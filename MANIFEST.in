@@ -1,6 +1,8 @@
-recursive-include src/codec_video_prep/libs *.so*
+recursive-include src/codec_video_prep/libs *.so* *.dylib
 include native/cv_reader_fast.cpp
 recursive-include ffmpeg_patch *
 include ffmpeg/ffmpeg-snapshot.tar.bz2
+include scripts/build_ffmpeg.sh
 include scripts/build_patched_ffmpeg.sh
 include build_pixel_ffmpeg.sh
+recursive-include tests *.py
