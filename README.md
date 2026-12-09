@@ -2,6 +2,8 @@
 
 Codec-aware video preprocessing for training and inference. Extracts codec-level bitcost information from **H.264 / HEVC / VP9** videos and turns them into patch-canvases ready for downstream vision models.
 
+> **Portable build (0.3.0+portable.1).** This branch builds on macOS (arm64, x86_64) and Linux (x86_64, aarch64) for CPython 3.10–3.13. It works with NumPy 2, so it can share an environment with PyTorch / vLLM, and it implements the 0.3.0 native API (`read_video_stream` and others). See [PORTABLE.md](PORTABLE.md) for what changed and how it was verified, and `scripts/build_macos_wheels.sh` / `scripts/build_linux_wheels.sh` to build wheels.
+
 ## What it does
 
 - **Pixel-capable patched FFmpeg decoder** – Instruments the H.264 / HEVC / VP9 decoder to export per-macroblock (H.264) or per-CTU (HEVC) **bitcost** maps while keeping normal reconstruction available.

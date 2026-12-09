@@ -1,0 +1,80 @@
+name: Build portable wheels
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ["v*"]
+
+jobs:
+  linux:
+    name: Linux ${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: x86_64, runner: ubuntu-24.04 }
+          - { arch: aarch64, runner: ubuntu-24.04-arm }
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build wheels (manylinux_2_28, CPython 3.10-3.13)
+        run: bash scripts/build_linux_wheels.sh ${{ matrix.arch }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Test the cp312 wheel
+        run: |
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
+          python -m pip install pytest wheelhouse/linux-${{ matrix.arch }}/*cp312*.whl
+          cd /tmp && python -m pytest -q "$GITHUB_WORKSPACE/tests"
+          codec-video-prep-doctor
+      - name: Check metadata
+        run: python -m pip install twine && python -m twine check wheelhouse/linux-${{ matrix.arch }}/*.whl
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wheels-linux-${{ matrix.arch }}
+          path: wheelhouse/linux-${{ matrix.arch }}/*.whl
+          if-no-files-found: error
+
+  macos:
+    name: macOS ${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: arm64, runner: macos-latest }
+          - { arch: x86_64, runner: macos-15-intel }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+      - name: Build wheels (CPython 3.10-3.13)
+        run: bash scripts/build_macos_wheels.sh
+      - name: Test the cp312 wheel
+        run: |
+          brew install ffmpeg
+          uv venv -p 3.12 /tmp/t && source /tmp/t/bin/activate
+          uv pip install pytest wheelhouse/macos-${{ matrix.arch }}/*cp312*.whl
+          cd /tmp && python -m pytest -q "$GITHUB_WORKSPACE/tests"
+          codec-video-prep-doctor
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wheels-macos-${{ matrix.arch }}
+          path: wheelhouse/macos-${{ matrix.arch }}/*.whl
+          if-no-files-found: error
+
+  release:
+    name: Attach wheels to the GitHub release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [linux, macos]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*.whl

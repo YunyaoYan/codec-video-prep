@@ -27,19 +27,23 @@ def _parse_fps(value: Any) -> float:
         return _to_float(text)
 
 
-def probe_video(video_path: str) -> VideoMetadata:
+def probe_video(video_path: str, *, count_frames: bool = False) -> VideoMetadata:
     cmd = [
         "ffprobe",
         "-v",
         "error",
+    ]
+    if bool(count_frames):
+        cmd.append("-count_frames")
+    cmd.extend([
         "-select_streams",
         "v:0",
         "-show_entries",
-        "stream=codec_name,width,height,bit_rate,avg_frame_rate,nb_frames:format=bit_rate,duration",
+        "stream=codec_name,width,height,bit_rate,avg_frame_rate,nb_frames,nb_read_frames:format=bit_rate,duration",
         "-of",
         "json",
         str(video_path),
-    ]
+    ])
     proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=True)
     data: Dict[str, Any] = json.loads(proc.stdout or "{}")
     streams = data.get("streams") if isinstance(data.get("streams"), list) else []
@@ -48,7 +52,11 @@ def probe_video(video_path: str) -> VideoMetadata:
 
     fps = _parse_fps(stream.get("avg_frame_rate"))
     duration = _to_float(fmt.get("duration"))
-    total_frames = int(_to_float(stream.get("nb_frames")))
+    total_frames = 0
+    if bool(count_frames):
+        total_frames = int(_to_float(stream.get("nb_read_frames")))
+    if total_frames <= 0:
+        total_frames = int(_to_float(stream.get("nb_frames")))
     if total_frames <= 0 and fps > 0 and duration > 0:
         total_frames = int(round(float(fps) * float(duration)))
 

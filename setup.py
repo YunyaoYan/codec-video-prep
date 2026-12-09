@@ -4,6 +4,7 @@ This file handles the C++ extension build and FFmpeg library bundling.
 PEP 517 metadata is defined in pyproject.toml.
 """
 
+import sys
 from pathlib import Path
 
 import numpy
@@ -12,17 +13,30 @@ from setuptools import Extension, find_packages, setup
 ROOT = Path(__file__).parent
 ffmpeg_root = ROOT / "build_ffmpeg_install"
 
-extra_link_args = [
-    f"-L{ffmpeg_root / 'lib'}",
-    "-Wl,--no-as-needed",
-    "-lavformat",
-    "-lavcodec",
-    "-lswscale",
-    "-lavutil",
-    "-Wl,--as-needed",
-    "-Wl,-rpath,$ORIGIN/libs",
-    "-Wl,-Bsymbolic",
-]
+if sys.platform == "darwin":
+    # Apple ld: no --as-needed/-Bsymbolic; dylibs carry @rpath install names.
+    extra_link_args = [
+        f"-L{ffmpeg_root / 'lib'}",
+        "-lavformat",
+        "-lavcodec",
+        "-lswscale",
+        "-lavutil",
+        "-Wl,-rpath,@loader_path/libs",
+    ]
+    bundled_libs = ["libs/*.dylib"]
+else:
+    extra_link_args = [
+        f"-L{ffmpeg_root / 'lib'}",
+        "-Wl,--no-as-needed",
+        "-lavformat",
+        "-lavcodec",
+        "-lswscale",
+        "-lavutil",
+        "-Wl,--as-needed",
+        "-Wl,-rpath,$ORIGIN/libs",
+        "-Wl,-Bsymbolic",
+    ]
+    bundled_libs = ["libs/*.so*"]
 
 ext = Extension(
     "codec_video_prep.cv_reader_fast",
@@ -35,6 +49,7 @@ ext = Extension(
     libraries=[],
     language="c++",
     extra_compile_args=["-std=c++11", "-O3"],
+    define_macros=[("NPY_NO_DEPRECATED_API", "NPY_1_7_API_VERSION")],
     extra_link_args=extra_link_args,
 )
 
@@ -52,27 +67,11 @@ package_dir = {
 }
 
 setup(
-    name="codec-video-prep",
-    version="0.2.5",
-    description="Codec-aware video preprocessing for training and inference",
-    python_requires=">=3.10",
-    install_requires=[
-        "numpy>=1.23,<2.0",
-        "opencv-python-headless<4.12",
-        "Pillow",
-    ],
-    entry_points={
-        "console_scripts": [
-            "codec-video-prep=codec_video_prep.cli:main",
-            "codec-video-prep-doctor=codec_video_prep.doctor:main",
-            "cv-preinfer=compressed_video_preinfer.cli:main",
-            "cv-preinfer-doctor=compressed_video_preinfer.doctor:main",
-        ],
-    },
+    # Name, version, dependencies and scripts live in pyproject.toml.
     packages=packages,
     package_dir=package_dir,
     package_data={
-        "codec_video_prep": ["libs/*.so*"],
+        "codec_video_prep": bundled_libs,
         "codec_selector": [],
     },
     ext_modules=[ext],
