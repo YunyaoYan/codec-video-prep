@@ -87,6 +87,10 @@ def sample_frames(meta: VideoMetadata, cfg: BitcostReadinessConfig) -> Tuple[Lis
     else:
         frame_ids = sample_fps(meta.total_frames, meta.fps, cfg.sample_fps)
 
+    if mode == "fps" and int(cfg.num_sampled_frames) > 0:
+        frame_ids = frame_ids[:int(cfg.num_sampled_frames)]
+        debug["fps_sample_cap"] = int(cfg.num_sampled_frames)
+
     debug["sampled_frames"] = int(len(frame_ids))
     return [int(x) for x in frame_ids], debug
 

@@ -27,6 +27,13 @@ def save_canvases(
         return out
 
     fmt_use = str(fmt).lower().strip()
+    if fmt_use in {"npy", "npy_chunk"}:
+        fp = out_p / "canvases.npy"
+        mmap = np.lib.format.open_memmap(fp, mode="w+", dtype=np.uint8, shape=images_rgb.shape)
+        mmap[:] = images_rgb
+        mmap.flush()
+        del mmap
+        return [fp.name]
     if fmt_use not in {"jpg", "png"}:
         raise ValueError(f"unsupported canvas format: {fmt}")
     q = int(max(1, min(100, int(quality))))

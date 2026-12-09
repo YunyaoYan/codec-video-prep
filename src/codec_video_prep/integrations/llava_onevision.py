@@ -58,7 +58,13 @@ class LlavaCodecPreprocessConfig:
     avoid_keyframes: bool = True
     parallel_decode_cv_reader: bool = False
     canvas_format: str = "jpg"
-    decode_backend: str = "ffmpeg_native"
+    decode_backend: str = "cv_reader_pixels"
+    decode_mode: str = "sequential"
+    decode_index_cache_dir: str = ""
+    decode_sparse_switch_margin: float = 0.90
+    decode_sparse_seek_overhead_packets: float = 64.0
+    decode_sparse_merge_gap_packets: int = 0
+    two_stage_pixels: bool = False
     parallel_segments: int = 0
     threads_per_segment: int = 4
     segment_guard_frames: int = 30
@@ -95,7 +101,17 @@ class LlavaCodecPreprocessConfig:
             avoid_keyframes=_as_bool(kwargs.get("codec_avoid_keyframes", True)),
             parallel_decode_cv_reader=_as_bool(kwargs.get("codec_parallel_decode_cv_reader", False)),
             canvas_format=str(kwargs.get("codec_canvas_format", "jpg")),
-            decode_backend=str(kwargs.get("codec_decode_backend", "ffmpeg_native")),
+            decode_backend=str(kwargs.get("codec_decode_backend", "cv_reader_pixels")),
+            decode_mode=str(kwargs.get("codec_decode_mode", "sequential")),
+            decode_index_cache_dir=str(kwargs.get("codec_decode_index_cache_dir", "")),
+            decode_sparse_switch_margin=float(kwargs.get("codec_decode_sparse_switch_margin", 0.90)),
+            decode_sparse_seek_overhead_packets=float(
+                kwargs.get("codec_decode_sparse_seek_overhead_packets", 64.0)
+            ),
+            decode_sparse_merge_gap_packets=int(
+                kwargs.get("codec_decode_sparse_merge_gap_packets", 0)
+            ),
+            two_stage_pixels=_as_bool(kwargs.get("codec_two_stage_pixels", False)),
             parallel_segments=int(kwargs.get("codec_parallel_segments", 0)),
             threads_per_segment=int(kwargs.get("codec_threads_per_segment", 4)),
             segment_guard_frames=int(kwargs.get("codec_segment_guard_frames", 30)),
@@ -203,6 +219,12 @@ class LlavaOneVisionCodecPreprocessor:
                 avoid_keyframes=bool(cfg.avoid_keyframes),
                 parallel_decode_cv_reader=bool(cfg.parallel_decode_cv_reader),
                 decode_backend=str(cfg.decode_backend),
+                decode_mode=str(cfg.decode_mode),
+                decode_index_cache_dir=str(cfg.decode_index_cache_dir),
+                decode_sparse_switch_margin=float(cfg.decode_sparse_switch_margin),
+                decode_sparse_seek_overhead_packets=float(cfg.decode_sparse_seek_overhead_packets),
+                decode_sparse_merge_gap_packets=int(cfg.decode_sparse_merge_gap_packets),
+                two_stage_pixels=bool(cfg.two_stage_pixels),
                 parallel_segments=int(cfg.parallel_segments),
                 threads_per_segment=int(cfg.threads_per_segment),
                 segment_guard_frames=int(cfg.segment_guard_frames),
@@ -261,15 +283,20 @@ def drop_padding_canvases(
     positions = src_positions.reshape(n_canvas, ppc, 3)
     canvas_t = positions[..., 0]
     keep_mask = (canvas_t >= 0).any(axis=1)
-    bad = keep_mask & ~((canvas_t >= 0).all(axis=1))
-    if bool(bad.any()):
-        raise ValueError("encountered half-padding canvas; expected canvas-granular padding")
     dropped = int(n_canvas - int(keep_mask.sum()))
     if dropped == 0:
-        return images, src_positions, 0
-    kept_images = [img for img, keep in zip(images, keep_mask.tolist()) if keep]
-    kept_positions = positions[keep_mask].reshape(-1, 3)
-    return kept_images, kept_positions, dropped
+        kept_images = images
+        kept_positions = positions
+    else:
+        kept_images = [img for img, keep in zip(images, keep_mask.tolist()) if keep]
+        kept_positions = positions[keep_mask]
+    for canvas_pos in kept_positions:
+        valid = canvas_pos[:, 0] >= 0
+        if bool(valid.all()):
+            continue
+        fill = canvas_pos[valid][0]
+        canvas_pos[~valid] = fill
+    return kept_images, kept_positions.reshape(-1, 3), dropped
 
 
 def convert_positions_to_block_layout(
