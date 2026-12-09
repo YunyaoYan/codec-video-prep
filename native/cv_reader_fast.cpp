@@ -23,6 +23,7 @@ extern "C" {
 #include <libavutil/opt.h>
 #include <libswscale/swscale.h>
 #include <libavutil/imgutils.h>
+#include <libavutil/motion_vector.h>
 }
 
 #include <Python.h>
@@ -86,6 +87,37 @@ typedef struct CvrTargetBitcostCtx {
     const uint8_t *frame_bitmap;
     int tolerance;
 } CvrTargetBitcostCtx;
+
+/* Per-call export options shared by every reader (0.3.0 API). */
+enum BitcostGrid { CVR_GRID_ALL = 0, CVR_GRID_SUB, CVR_GRID_MB, CVR_GRID_CTU };
+struct ExportOpts {
+    int grid;
+    int export_mv;
+};
+
+static int
+parse_bitcost_grid(const char *s, int *out)
+{
+    if (!s || !*s || strcmp(s, "all") == 0) { *out = CVR_GRID_ALL; return 0; }
+    if (strcmp(s, "sub") == 0) { *out = CVR_GRID_SUB; return 0; }
+    if (strcmp(s, "mb") == 0)  { *out = CVR_GRID_MB;  return 0; }
+    if (strcmp(s, "ctu") == 0) { *out = CVR_GRID_CTU; return 0; }
+    PyErr_Format(PyExc_ValueError, "bitcost_grid must be one of all/sub/mb/ctu, got %s", s);
+    return -1;
+}
+
+/* Export the coarse grid (mb or ctu) and/or the sub grid. A grid the codec
+   does not have (e.g. ctu for H.264) falls back to exporting everything. */
+static void
+grid_wants(int grid, int coarse_kind, int *want_coarse, int *want_sub)
+{
+    *want_coarse = grid == CVR_GRID_ALL || grid == coarse_kind;
+    *want_sub = grid == CVR_GRID_ALL || grid == CVR_GRID_SUB;
+    if (!*want_coarse && !*want_sub) {
+        *want_coarse = 1;
+        *want_sub = 1;
+    }
+}
 
 static const int32_t *h264_mb_costs_ptr(const H264MbBitCostMap *map) {
     return (const int32_t *)((const uint8_t *)map + sizeof(H264MbBitCostMap));
@@ -209,8 +241,10 @@ make_numpy_copy(int ndim, const npy_intp *dims, int typenum,
 /* Extract bitcost dict from frame->opaque_ref                         */
 /* ------------------------------------------------------------------ */
 static PyObject *
-extract_h264_bitcost(AVFrame *frame)
+extract_h264_bitcost(AVFrame *frame, int grid)
 {
+    int want_coarse, want_sub;
+    grid_wants(grid, CVR_GRID_MB, &want_coarse, &want_sub);
     if (!frame->opaque_ref || !frame->opaque_ref->data)
         Py_RETURN_NONE;
 
@@ -255,8 +289,8 @@ extract_h264_bitcost(AVFrame *frame)
         return nullptr;
     }
 
-    PyDict_SetItemString(dict, "mb_bit_cost",  mb_arr);
-    PyDict_SetItemString(dict, "sub_mb_bit_cost", sub_arr);
+    if (want_coarse) PyDict_SetItemString(dict, "mb_bit_cost",  mb_arr);
+    if (want_sub) PyDict_SetItemString(dict, "sub_mb_bit_cost", sub_arr);
     PyDict_SetItemString(dict, "mb_width",     PyLong_FromLong(map->mb_width));
     PyDict_SetItemString(dict, "mb_height",    PyLong_FromLong(map->mb_height));
     PyDict_SetItemString(dict, "mb_stride",    PyLong_FromLong(map->mb_stride));
@@ -270,8 +304,10 @@ extract_h264_bitcost(AVFrame *frame)
 }
 
 static PyObject *
-extract_hevc_bitcost(AVFrame *frame)
+extract_hevc_bitcost(AVFrame *frame, int grid)
 {
+    int want_coarse, want_sub;
+    grid_wants(grid, CVR_GRID_CTU, &want_coarse, &want_sub);
     if (!frame->opaque_ref || !frame->opaque_ref->data)
         Py_RETURN_NONE;
 
@@ -316,8 +352,8 @@ extract_hevc_bitcost(AVFrame *frame)
         return nullptr;
     }
 
-    PyDict_SetItemString(dict, "ctu_bit_cost", ctu_arr);
-    PyDict_SetItemString(dict, "sub_mb_bit_cost", sub_arr);
+    if (want_coarse) PyDict_SetItemString(dict, "ctu_bit_cost", ctu_arr);
+    if (want_sub) PyDict_SetItemString(dict, "sub_mb_bit_cost", sub_arr);
     PyDict_SetItemString(dict, "ctb_width", PyLong_FromLong(map->ctb_width));
     PyDict_SetItemString(dict, "ctb_height", PyLong_FromLong(map->ctb_height));
     PyDict_SetItemString(dict, "ctb_stride", PyLong_FromLong(map->ctb_stride));
@@ -332,8 +368,10 @@ extract_hevc_bitcost(AVFrame *frame)
 }
 
 static PyObject *
-extract_vp9_bitcost(AVFrame *frame)
+extract_vp9_bitcost(AVFrame *frame, int grid)
 {
+    int want_coarse, want_sub;
+    grid_wants(grid, CVR_GRID_CTU, &want_coarse, &want_sub);
     if (!frame->opaque_ref || !frame->opaque_ref->data)
         Py_RETURN_NONE;
 
@@ -378,8 +416,8 @@ extract_vp9_bitcost(AVFrame *frame)
         return nullptr;
     }
 
-    PyDict_SetItemString(dict, "ctu_bit_cost",  sb_arr);
-    PyDict_SetItemString(dict, "sub_mb_bit_cost", sub_arr);
+    if (want_coarse) PyDict_SetItemString(dict, "ctu_bit_cost",  sb_arr);
+    if (want_sub) PyDict_SetItemString(dict, "sub_mb_bit_cost", sub_arr);
     PyDict_SetItemString(dict, "ctb_width",     PyLong_FromLong(map->sb_width));
     PyDict_SetItemString(dict, "ctb_height",    PyLong_FromLong(map->sb_height));
     PyDict_SetItemString(dict, "ctb_stride",    PyLong_FromLong(map->sb_stride));
@@ -393,7 +431,7 @@ extract_vp9_bitcost(AVFrame *frame)
 }
 
 static PyObject *
-extract_bitcost(AVFrame *frame)
+extract_bitcost(AVFrame *frame, int grid)
 {
     if (!frame->opaque_ref || !frame->opaque_ref->data)
         Py_RETURN_NONE;
@@ -401,11 +439,11 @@ extract_bitcost(AVFrame *frame)
         Py_RETURN_NONE;
     uint32_t magic = *(const uint32_t *)frame->opaque_ref->data;
     if (magic == H264_MB_BIT_COST_MAP_MAGIC)
-        return extract_h264_bitcost(frame);
+        return extract_h264_bitcost(frame, grid);
     if (magic == HEVC_CTU_BIT_COST_MAP_MAGIC)
-        return extract_hevc_bitcost(frame);
+        return extract_hevc_bitcost(frame, grid);
     if (magic == VP9_SB_BIT_COST_MAP_MAGIC)
-        return extract_vp9_bitcost(frame);
+        return extract_vp9_bitcost(frame, grid);
     Py_RETURN_NONE;
 }
 
@@ -413,8 +451,59 @@ extract_bitcost(AVFrame *frame)
 /* Build one frame result dict                                         */
 /* ------------------------------------------------------------------ */
 static PyObject *
+ts_or_none(int64_t v)
+{
+    if (v == AV_NOPTS_VALUE)
+        Py_RETURN_NONE;
+    return PyLong_FromLongLong((long long)v);
+}
+
+static void
+dict_steal(PyObject *dict, const char *key, PyObject *value)
+{
+    if (value) {
+        PyDict_SetItemString(dict, key, value);
+        Py_DECREF(value);
+    }
+}
+
+/* Motion vectors as {"motion_vectors": int32[N, 8]} with columns
+   src_x, src_y, dst_x, dst_y, motion_x, motion_y, width, height. */
+static PyObject *
+extract_motion_vectors(AVFrame *frame)
+{
+    AVFrameSideData *sd = av_frame_get_side_data(frame, AV_FRAME_DATA_MOTION_VECTORS);
+    npy_intp n = sd ? (npy_intp)(sd->size / sizeof(AVMotionVector)) : 0;
+    npy_intp dims[2] = {n, 8};
+    PyObject *arr = PyArray_SimpleNew(2, dims, NPY_INT32);
+    if (!arr)
+        return nullptr;
+    int32_t *out = (int32_t *)PyArray_DATA((PyArrayObject *)arr);
+    const AVMotionVector *mvs = sd ? (const AVMotionVector *)sd->data : nullptr;
+    for (npy_intp i = 0; i < n; ++i) {
+        const AVMotionVector *mv = &mvs[i];
+        int32_t *row = out + i * 8;
+        row[0] = mv->src_x;  row[1] = mv->src_y;
+        row[2] = mv->dst_x;  row[3] = mv->dst_y;
+        row[4] = mv->motion_x; row[5] = mv->motion_y;
+        row[6] = mv->w;      row[7] = mv->h;
+    }
+    PyObject *dict = PyDict_New();
+    if (!dict) {
+        Py_DECREF(arr);
+        return nullptr;
+    }
+    dict_steal(dict, "motion_vectors", arr);
+    dict_steal(dict, "count", PyLong_FromLong((long)n));
+    dict_steal(dict, "motion_scale", PyLong_FromLong(n > 0 ? mvs[0].motion_scale : 0));
+    return dict;
+}
+
+static const ExportOpts kDefaultExportOpts = {CVR_GRID_ALL, 0};
+
+static PyObject *
 build_frame_dict(AVFrame *frame, int frame_count, AVCodecContext *dec_ctx,
-                 int export_bitcost)
+                 int export_bitcost, const ExportOpts *xo = &kDefaultExportOpts)
 {
     PyObject *item = PyDict_New();
     if (!item)
@@ -434,8 +523,23 @@ build_frame_dict(AVFrame *frame, int frame_count, AVCodecContext *dec_ctx,
     const char *codec_name = dec_ctx->codec ? dec_ctx->codec->name : "unknown";
     PyDict_SetItemString(item, "codec_name", PyUnicode_FromString(codec_name));
 
+    int64_t actual_pts = frame->pts != AV_NOPTS_VALUE ? frame->pts : frame->best_effort_timestamp;
+    dict_steal(item, "actual_pts", ts_or_none(actual_pts));
+    dict_steal(item, "frame_pts", ts_or_none(frame->pts));
+    dict_steal(item, "best_effort_timestamp", ts_or_none(frame->best_effort_timestamp));
+    dict_steal(item, "pkt_dts", ts_or_none(frame->pkt_dts));
+
+    if (xo->export_mv) {
+        PyObject *mv = extract_motion_vectors(frame);
+        if (!mv) {
+            Py_DECREF(item);
+            return nullptr;
+        }
+        dict_steal(item, "motion_vectors", mv);
+    }
+
     if (export_bitcost) {
-        PyObject *bitcost = extract_bitcost(frame);
+        PyObject *bitcost = extract_bitcost(frame, xo->grid);
         if (!bitcost) {
             Py_DECREF(item);
             return nullptr;
@@ -521,12 +625,18 @@ read_video_fast(PyObject *self, PyObject *args, PyObject *kwargs)
     int thread_count = 1;
     int export_bitcost = 0;
     const char *thread_type_str = "auto";
+    int export_mv = 0;
+    const char *bitcost_grid_str = "all";
 
-    static const char *kwlist[] = {"path", "thread_count", "export_bitcost", "thread_type", nullptr};
-    if (!PyArg_ParseTupleAndKeywords(args, kwargs, "s|iis",
+    static const char *kwlist[] = {"path", "thread_count", "export_bitcost", "export_mv", "thread_type", "bitcost_grid", nullptr};
+    if (!PyArg_ParseTupleAndKeywords(args, kwargs, "s|iiiss",
                                      (char **)kwlist,
-                                     &path, &thread_count, &export_bitcost,
-                                     &thread_type_str))
+                                     &path, &thread_count, &export_bitcost, &export_mv,
+                                     &thread_type_str, &bitcost_grid_str))
+        return nullptr;
+    ExportOpts xopts;
+    xopts.export_mv = export_mv;
+    if (parse_bitcost_grid(bitcost_grid_str, &xopts.grid) < 0)
         return nullptr;
 
     int thread_type = FF_THREAD_FRAME;
@@ -576,6 +686,10 @@ read_video_fast(PyObject *self, PyObject *args, PyObject *kwargs)
     dec_ctx->skip_loop_filter = AVDISCARD_ALL;
     dec_ctx->skip_idct = AVDISCARD_ALL;
 
+    if (xopts.export_mv)
+
+        dec_ctx->flags2 |= AV_CODEC_FLAG2_EXPORT_MVS;
+
     if (avcodec_open2(dec_ctx, dec, &opts) < 0) {
         av_dict_free(&opts);
         avcodec_free_context(&dec_ctx);
@@ -599,7 +713,7 @@ read_video_fast(PyObject *self, PyObject *args, PyObject *kwargs)
                     break;
 
                 PyObject *item = build_frame_dict(frame, frame_count, dec_ctx,
-                                                    export_bitcost);
+                                                    export_bitcost, &xopts);
                 if (!item) {
                     Py_DECREF(results);
                     results = nullptr;
@@ -623,7 +737,7 @@ read_video_fast(PyObject *self, PyObject *args, PyObject *kwargs)
             break;
 
         PyObject *item = build_frame_dict(frame, frame_count, dec_ctx,
-                                            export_bitcost);
+                                            export_bitcost, &xopts);
         if (!item) {
             Py_DECREF(results);
             results = nullptr;
@@ -660,12 +774,18 @@ read_video_fast_selected(PyObject *self, PyObject *args, PyObject *kwargs)
     PyObject *keyframe_pts_obj = nullptr;
     int export_pixels = 0;
     int out_w = 0, out_h = 0;
-    static const char *kwlist[] = {"path", "frame_ids", "thread_count", "export_bitcost", "thread_type", "keyframe_pts", "export_pixels", "out_w", "out_h", nullptr};
-    if (!PyArg_ParseTupleAndKeywords(args, kwargs, "sO|iisOiii",
+    int export_mv = 0;
+    const char *bitcost_grid_str = "all";
+    static const char *kwlist[] = {"path", "frame_ids", "thread_count", "export_bitcost", "export_mv", "thread_type", "keyframe_pts", "export_pixels", "out_w", "out_h", "bitcost_grid", nullptr};
+    if (!PyArg_ParseTupleAndKeywords(args, kwargs, "sO|iiisOiiis",
                                      (char **)kwlist,
                                      &path, &frame_ids_obj, &thread_count, &export_bitcost,
-                                     &thread_type_str, &keyframe_pts_obj,
-                                     &export_pixels, &out_w, &out_h))
+                                     &export_mv, &thread_type_str, &keyframe_pts_obj,
+                                     &export_pixels, &out_w, &out_h, &bitcost_grid_str))
+        return nullptr;
+    ExportOpts xopts;
+    xopts.export_mv = export_mv;
+    if (parse_bitcost_grid(bitcost_grid_str, &xopts.grid) < 0)
         return nullptr;
 
     std::unordered_map<int, int> wanted_counts;
@@ -783,7 +903,12 @@ read_video_fast_selected(PyObject *self, PyObject *args, PyObject *kwargs)
     target_ctx.enabled = (export_bitcost && !cvr_disable_target_only && !use_gop_seek) ? 1 : 0;
     target_ctx.max_frame = max_wanted;
     target_ctx.frame_bitmap = wanted_bitmap.empty() ? nullptr : wanted_bitmap.data();
-    target_ctx.tolerance = 1;
+    // The patched decoder matches targets against avctx->frame_number, which
+    // counts frames already output. With B-frames a reference frame is decoded
+    // while earlier frames are still buffered, so it lags its display index by
+    // more than the original tolerance of 1 and lost its bitcost. Widen the
+    // window by the stream's reorder depth.
+    target_ctx.tolerance = 1 + 2 * FFMAX(st->codecpar->video_delay, 2);
     dec_ctx->opaque = &target_ctx;
 
     AVDictionary *opts = nullptr;
@@ -793,6 +918,10 @@ read_video_fast_selected(PyObject *self, PyObject *args, PyObject *kwargs)
     dec_ctx->skip_loop_filter = AVDISCARD_ALL;
     if (!export_pixels)
         dec_ctx->skip_idct = AVDISCARD_ALL;
+
+    if (xopts.export_mv)
+
+        dec_ctx->flags2 |= AV_CODEC_FLAG2_EXPORT_MVS;
 
     if (avcodec_open2(dec_ctx, dec, &opts) < 0) {
         av_dict_free(&opts);
@@ -899,7 +1028,7 @@ read_video_fast_selected(PyObject *self, PyObject *args, PyObject *kwargs)
                                 diag_selected_valid++;
                         }
                         PyObject *item = build_frame_dict(frame, target_fid, dec_ctx,
-                                                            export_bitcost);
+                                                            export_bitcost, &xopts);
                         if (!item) {
                             Py_DECREF(results);
                             results = nullptr;
@@ -966,7 +1095,7 @@ read_video_fast_selected(PyObject *self, PyObject *args, PyObject *kwargs)
                                 diag_selected_valid++;
                         }
                         PyObject *item = build_frame_dict(frame, target_fid, dec_ctx,
-                                                            export_bitcost);
+                                                            export_bitcost, &xopts);
                         if (!item) {
                             Py_DECREF(results);
                             results = nullptr;
@@ -1022,7 +1151,7 @@ read_video_fast_selected(PyObject *self, PyObject *args, PyObject *kwargs)
                                 diag_selected_valid++;
                         }
                         PyObject *item = build_frame_dict(frame, frame_count, dec_ctx,
-                                                            export_bitcost);
+                                                            export_bitcost, &xopts);
                         if (!item) {
                             Py_DECREF(results);
                             results = nullptr;
@@ -1066,7 +1195,7 @@ read_video_fast_selected(PyObject *self, PyObject *args, PyObject *kwargs)
                 auto it = wanted_counts.find(frame_count);
                 if (it != wanted_counts.end() && it->second > 0) {
                     PyObject *item = build_frame_dict(frame, frame_count, dec_ctx,
-                                                        export_bitcost);
+                                                        export_bitcost, &xopts);
                     if (!item) {
                         Py_DECREF(results);
                         results = nullptr;
@@ -1130,16 +1259,23 @@ read_video_fast_selected_segment(PyObject *self, PyObject *args, PyObject *kwarg
     int out_w = 0;
     int out_h = 0;
 
+    int export_mv = 0;
+    const char *bitcost_grid_str = "all";
+
     static const char *kwlist[] = {
         "path", "frame_ids", "seek_frame", "end_frame",
-        "thread_count", "export_bitcost", "thread_type",
-        "export_pixels", "out_w", "out_h", nullptr
+        "thread_count", "export_bitcost", "export_mv", "thread_type",
+        "export_pixels", "out_w", "out_h", "bitcost_grid", nullptr
     };
-    if (!PyArg_ParseTupleAndKeywords(args, kwargs, "sOii|iisiii",
+    if (!PyArg_ParseTupleAndKeywords(args, kwargs, "sOii|iiisiiis",
                                      (char **)kwlist,
                                      &path, &frame_ids_obj, &seek_frame, &end_frame,
-                                     &thread_count, &export_bitcost, &thread_type_str,
-                                     &export_pixels, &out_w, &out_h))
+                                     &thread_count, &export_bitcost, &export_mv, &thread_type_str,
+                                     &export_pixels, &out_w, &out_h, &bitcost_grid_str))
+        return nullptr;
+    ExportOpts xopts;
+    xopts.export_mv = export_mv;
+    if (parse_bitcost_grid(bitcost_grid_str, &xopts.grid) < 0)
         return nullptr;
 
     std::unordered_map<int, int> wanted_counts;
@@ -1226,7 +1362,12 @@ read_video_fast_selected_segment(PyObject *self, PyObject *args, PyObject *kwarg
     target_ctx.enabled = 0;  /* Segment seek uses global PTS mapping; avoid local decoder frame-number pruning. */
     target_ctx.max_frame = max_wanted;
     target_ctx.frame_bitmap = nullptr;
-    target_ctx.tolerance = 1;
+    // The patched decoder matches targets against avctx->frame_number, which
+    // counts frames already output. With B-frames a reference frame is decoded
+    // while earlier frames are still buffered, so it lags its display index by
+    // more than the original tolerance of 1 and lost its bitcost. Widen the
+    // window by the stream's reorder depth.
+    target_ctx.tolerance = 1 + 2 * FFMAX(st->codecpar->video_delay, 2);
     dec_ctx->opaque = &target_ctx;
 
     AVDictionary *opts = nullptr;
@@ -1236,6 +1377,10 @@ read_video_fast_selected_segment(PyObject *self, PyObject *args, PyObject *kwarg
     dec_ctx->skip_loop_filter = AVDISCARD_ALL;
     if (!export_pixels)
         dec_ctx->skip_idct = AVDISCARD_ALL;
+
+    if (xopts.export_mv)
+
+        dec_ctx->flags2 |= AV_CODEC_FLAG2_EXPORT_MVS;
 
     if (avcodec_open2(dec_ctx, dec, &opts) < 0) {
         av_dict_free(&opts);
@@ -1282,7 +1427,7 @@ read_video_fast_selected_segment(PyObject *self, PyObject *args, PyObject *kwarg
 
                 auto it = wanted_counts.find(frame_idx);
                 if (it != wanted_counts.end() && it->second > 0) {
-                    PyObject *item = build_frame_dict(frame, frame_idx, dec_ctx, export_bitcost);
+                    PyObject *item = build_frame_dict(frame, frame_idx, dec_ctx, export_bitcost, &xopts);
                     if (!item) {
                         Py_DECREF(results);
                         results = nullptr;
@@ -1330,7 +1475,7 @@ read_video_fast_selected_segment(PyObject *self, PyObject *args, PyObject *kwarg
 
             auto it = wanted_counts.find(frame_idx);
             if (it != wanted_counts.end() && it->second > 0) {
-                PyObject *item = build_frame_dict(frame, frame_idx, dec_ctx, export_bitcost);
+                PyObject *item = build_frame_dict(frame, frame_idx, dec_ctx, export_bitcost, &xopts);
                 if (!item) {
                     Py_DECREF(results);
                     results = nullptr;
@@ -1370,13 +1515,511 @@ cleanup_segment:
     return results;
 }
 
+/* ------------------------------------------------------------------ */
+/* Python entry point: strict H.264 selected frames joined by PTS      */
+/*                                                                    */
+/* Reimplemented from the 0.3.0 contract in                            */
+/* codec_selector.media.cv_reader_segment: seek to seek_ts (the safe   */
+/* IDR packet timestamp, or None for the start), decode, and return    */
+/* exactly one item per target_pts, tagged with the paired frame_id   */
+/* and actual_pts. No nearest/last substitution.                       */
+/* ------------------------------------------------------------------ */
+static PyObject *
+read_video_fast_selected_segment_pts(PyObject *self, PyObject *args, PyObject *kwargs)
+{
+    const char *path = nullptr;
+    PyObject *frame_ids_obj = nullptr;
+    PyObject *target_pts_obj = nullptr;
+    PyObject *seek_ts_obj = Py_None;
+    int thread_count = 1;
+    int export_bitcost = 0;
+    int export_mv = 0;
+    const char *thread_type_str = "auto";
+    int export_pixels = 0;
+    int out_w = 0, out_h = 0;
+    const char *bitcost_grid_str = "all";
+
+    static const char *kwlist[] = {
+        "path", "frame_ids", "target_pts", "seek_ts",
+        "thread_count", "export_bitcost", "export_mv", "thread_type",
+        "export_pixels", "out_w", "out_h", "bitcost_grid", nullptr
+    };
+    if (!PyArg_ParseTupleAndKeywords(args, kwargs, "sOOO|iiisiiis", (char **)kwlist,
+                                     &path, &frame_ids_obj, &target_pts_obj, &seek_ts_obj,
+                                     &thread_count, &export_bitcost, &export_mv,
+                                     &thread_type_str, &export_pixels, &out_w, &out_h,
+                                     &bitcost_grid_str))
+        return nullptr;
+    ExportOpts xopts;
+    xopts.export_mv = export_mv;
+    if (parse_bitcost_grid(bitcost_grid_str, &xopts.grid) < 0)
+        return nullptr;
+
+    PyObject *fid_seq = PySequence_Fast(frame_ids_obj, "frame_ids must be a sequence of ints");
+    if (!fid_seq) return nullptr;
+    PyObject *pts_seq = PySequence_Fast(target_pts_obj, "target_pts must be a sequence of ints");
+    if (!pts_seq) { Py_DECREF(fid_seq); return nullptr; }
+    Py_ssize_t n = PySequence_Fast_GET_SIZE(fid_seq);
+    if (PySequence_Fast_GET_SIZE(pts_seq) != n) {
+        Py_DECREF(fid_seq); Py_DECREF(pts_seq);
+        PyErr_SetString(PyExc_ValueError, "frame_ids and target_pts must have the same length");
+        return nullptr;
+    }
+    std::unordered_map<int64_t, int> fid_by_pts;
+    int64_t max_pts = INT64_MIN;
+    for (Py_ssize_t i = 0; i < n; ++i) {
+        long fid = PyLong_AsLong(PySequence_Fast_GET_ITEM(fid_seq, i));
+        long long pts = PyLong_AsLongLong(PySequence_Fast_GET_ITEM(pts_seq, i));
+        if (PyErr_Occurred()) { Py_DECREF(fid_seq); Py_DECREF(pts_seq); return nullptr; }
+        if (fid_by_pts.count((int64_t)pts)) {
+            Py_DECREF(fid_seq); Py_DECREF(pts_seq);
+            PyErr_SetString(PyExc_ValueError, "target_pts must be unique");
+            return nullptr;
+        }
+        fid_by_pts[(int64_t)pts] = (int)fid;
+        if ((int64_t)pts > max_pts) max_pts = (int64_t)pts;
+    }
+    Py_DECREF(fid_seq);
+    Py_DECREF(pts_seq);
+    int64_t seek_ts = AV_NOPTS_VALUE;
+    if (seek_ts_obj != Py_None) {
+        seek_ts = (int64_t)PyLong_AsLongLong(seek_ts_obj);
+        if (PyErr_Occurred()) return nullptr;
+    }
+
+    PyObject *results = PyList_New(0);
+    if (!results || n == 0)
+        return results;
+
+    int thread_type = FF_THREAD_SLICE;
+    if (strcmp(thread_type_str, "frame") == 0)
+        thread_type = FF_THREAD_FRAME;
+    else if (strcmp(thread_type_str, "slice") != 0)
+        thread_type = export_bitcost ? FF_THREAD_SLICE : FF_THREAD_FRAME;
+
+    AVFormatContext *fmt_ctx = nullptr;
+    if (avformat_open_input(&fmt_ctx, path, nullptr, nullptr) < 0 ||
+        avformat_find_stream_info(fmt_ctx, nullptr) < 0) {
+        if (fmt_ctx) avformat_close_input(&fmt_ctx);
+        Py_DECREF(results);
+        PyErr_SetString(PyExc_IOError, "Failed to open video file");
+        return nullptr;
+    }
+    int stream_idx = av_find_best_stream(fmt_ctx, AVMEDIA_TYPE_VIDEO, -1, -1, nullptr, 0);
+    if (stream_idx < 0 || fmt_ctx->streams[stream_idx]->codecpar->codec_id != AV_CODEC_ID_H264) {
+        avformat_close_input(&fmt_ctx);
+        Py_DECREF(results);
+        PyErr_SetString(PyExc_ValueError, "read_video_fast_selected_segment_pts supports H.264 only");
+        return nullptr;
+    }
+    AVStream *st = fmt_ctx->streams[stream_idx];
+    const AVCodec *dec = avcodec_find_decoder(st->codecpar->codec_id);
+    AVCodecContext *dec_ctx = avcodec_alloc_context3(dec);
+    avcodec_parameters_to_context(dec_ctx, st->codecpar);
+
+    CvrTargetBitcostCtx target_ctx;
+    memset(&target_ctx, 0, sizeof(target_ctx));
+    target_ctx.magic = CVR_TARGET_BITCOST_MAGIC;
+    target_ctx.enabled = 0;  /* identities are PTS-based; keep all bitcost */
+    dec_ctx->opaque = &target_ctx;
+
+    AVDictionary *opts = nullptr;
+    av_dict_set(&opts, "skip_loop_filter", "all", 0);
+    dec_ctx->thread_count = thread_count < 1 ? 1 : thread_count;
+    dec_ctx->thread_type = thread_type;
+    dec_ctx->skip_loop_filter = AVDISCARD_ALL;
+    if (!export_pixels)
+        dec_ctx->skip_idct = AVDISCARD_ALL;
+    if (xopts.export_mv)
+        dec_ctx->flags2 |= AV_CODEC_FLAG2_EXPORT_MVS;
+    if (avcodec_open2(dec_ctx, dec, &opts) < 0) {
+        av_dict_free(&opts);
+        avcodec_free_context(&dec_ctx);
+        avformat_close_input(&fmt_ctx);
+        Py_DECREF(results);
+        PyErr_SetString(PyExc_IOError, "Failed to open codec");
+        return nullptr;
+    }
+    av_dict_free(&opts);
+
+    if (seek_ts != AV_NOPTS_VALUE) {
+        if (av_seek_frame(fmt_ctx, stream_idx, seek_ts, AVSEEK_FLAG_BACKWARD) < 0) {
+            avcodec_free_context(&dec_ctx);
+            avformat_close_input(&fmt_ctx);
+            Py_DECREF(results);
+            PyErr_SetString(PyExc_IOError, "seek to seek_ts failed");
+            return nullptr;
+        }
+        avcodec_flush_buffers(dec_ctx);
+    }
+
+    AVPacket *pkt = av_packet_alloc();
+    AVFrame *frame = av_frame_alloc();
+    size_t found = 0;
+    int error = 0;
+    /* Stop once every target is found, or once demuxed packets are well past
+       the last target and the decoder has drained its reorder delay. */
+    int64_t past_max_packets = 0;
+
+    auto handle = [&](AVFrame *f) -> int {
+        int64_t pts = f->pts != AV_NOPTS_VALUE ? f->pts : f->best_effort_timestamp;
+        auto it = fid_by_pts.find(pts);
+        if (it == fid_by_pts.end() || it->second < 0)
+            return 0;
+        PyObject *item = build_frame_dict(f, it->second, dec_ctx, export_bitcost, &xopts);
+        if (!item) return -1;
+        if (export_pixels) {
+            PyObject *px = convert_frame_to_bgr(f, out_w, out_h);
+            if (!px) { Py_DECREF(item); return -1; }
+            PyDict_SetItemString(item, "pixels", px);
+            Py_DECREF(px);
+        }
+        PyList_Append(results, item);
+        Py_DECREF(item);
+        it->second = -1;  /* consumed: never emit the same identity twice */
+        found++;
+        return 0;
+    };
+
+    while (found < (size_t)n && av_read_frame(fmt_ctx, pkt) >= 0) {
+        if (pkt->stream_index == stream_idx) {
+            int64_t ppts = pkt->pts != AV_NOPTS_VALUE ? pkt->pts : pkt->dts;
+            if (ppts != AV_NOPTS_VALUE && ppts > max_pts)
+                past_max_packets++;
+            int ret = avcodec_send_packet(dec_ctx, pkt);
+            while (ret >= 0) {
+                ret = avcodec_receive_frame(dec_ctx, frame);
+                if (ret < 0) break;
+                if (handle(frame) < 0) { error = 1; av_frame_unref(frame); break; }
+                av_frame_unref(frame);
+            }
+        }
+        av_packet_unref(pkt);
+        if (error || past_max_packets > 32)
+            break;
+    }
+    if (!error && found < (size_t)n) {
+        avcodec_send_packet(dec_ctx, NULL);
+        while (avcodec_receive_frame(dec_ctx, frame) >= 0) {
+            if (handle(frame) < 0) { error = 1; av_frame_unref(frame); break; }
+            av_frame_unref(frame);
+        }
+    }
+
+    av_frame_free(&frame);
+    av_packet_free(&pkt);
+    avcodec_free_context(&dec_ctx);
+    avformat_close_input(&fmt_ctx);
+    if (error) {
+        Py_DECREF(results);
+        return nullptr;
+    }
+    return results;
+}
+
+/* ------------------------------------------------------------------ */
+/* Python entry point: callback-driven streaming decode (H.264 only)   */
+/*                                                                    */
+/* Reimplemented from the documented 0.3.0 contract used by           */
+/* ov_streaming.codec.stream_codec_video: every exported frame is      */
+/* passed to callback(record) with frame_idx, source_time_s, pixels    */
+/* (BGR, out_h x out_w) and bitcost; a falsy return stops decoding.    */
+/* ------------------------------------------------------------------ */
+static double
+monotonic_seconds()
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
+}
+
+struct StreamState {
+    PyObject *callback;
+    AVCodecContext *dec_ctx;
+    AVRational stream_base;
+    AVRational frame_base;
+    int64_t start_time;
+    double sample_fps;
+    double next_sample_t;
+    double max_seconds;
+    int out_w, out_h;
+    int export_bitcost;
+    int paced;
+    double wall_start;
+    int last_fid;
+    long frames_decoded;
+    long frames_exported;
+    long packets_submitted;
+    double first_pts_s;
+    double paced_sleep_s;
+    double last_decoded_time_s;
+    int stopped;
+};
+
+/* Returns 1 to continue, 0 to stop, -1 on Python error. */
+static int
+stream_handle_frame(StreamState *s, AVFrame *frame)
+{
+    int64_t pts = frame->best_effort_timestamp;
+    if (pts == AV_NOPTS_VALUE)
+        pts = frame->pts;
+    double t;
+    int fid;
+    if (pts != AV_NOPTS_VALUE) {
+        t = (double)(pts - s->start_time) * av_q2d(s->stream_base);
+        fid = (int)av_rescale_q(pts - s->start_time, s->stream_base, s->frame_base);
+    } else {
+        fid = s->last_fid + 1;
+        t = (double)fid * av_q2d(s->frame_base);
+    }
+    if (t < 0) t = 0;
+    if (fid <= s->last_fid) fid = s->last_fid + 1;  /* keep identities strictly increasing */
+    if (s->frames_decoded == 0)
+        s->first_pts_s = t;
+    s->frames_decoded++;
+
+    if (s->max_seconds > 0 && t > s->max_seconds + 1e-9)
+        return 0;
+    s->last_decoded_time_s = t;
+    s->last_fid = fid;
+
+    if (t + 1e-9 < s->next_sample_t)
+        return 1;
+    if (s->sample_fps > 0) {
+        double step = 1.0 / s->sample_fps;
+        while (s->next_sample_t <= t + 1e-9)
+            s->next_sample_t += step;
+    }
+
+    if (s->paced) {
+        double due = s->wall_start + t;
+        double now = monotonic_seconds();
+        if (due > now) {
+            s->paced_sleep_s += due - now;
+            Py_BEGIN_ALLOW_THREADS
+            struct timespec req;
+            double d = due - now;
+            req.tv_sec = (time_t)d;
+            req.tv_nsec = (long)((d - (double)req.tv_sec) * 1e9);
+            nanosleep(&req, nullptr);
+            Py_END_ALLOW_THREADS
+        }
+    }
+
+    PyObject *item = build_frame_dict(frame, fid, s->dec_ctx, s->export_bitcost);
+    if (!item)
+        return -1;
+    PyObject *v = PyFloat_FromDouble(t);
+    PyDict_SetItemString(item, "source_time_s", v);
+    Py_DECREF(v);
+    PyObject *pixels = convert_frame_to_bgr(frame, s->out_w, s->out_h);
+    if (!pixels) {
+        Py_DECREF(item);
+        return -1;
+    }
+    PyDict_SetItemString(item, "pixels", pixels);
+    Py_DECREF(pixels);
+
+    PyObject *ret = PyObject_CallFunctionObjArgs(s->callback, item, nullptr);
+    Py_DECREF(item);
+    if (!ret)
+        return -1;
+    int keep = PyObject_IsTrue(ret);
+    Py_DECREF(ret);
+    if (keep < 0)
+        return -1;
+    s->frames_exported++;
+    return keep ? 1 : 0;
+}
+
+static PyObject *
+read_video_stream(PyObject *self, PyObject *args, PyObject *kwargs)
+{
+    const char *path = nullptr;
+    PyObject *callback = nullptr;
+    double sample_fps = 24.0;
+    int out_w = 672, out_h = 384;
+    double max_seconds = 0.0;
+    int export_bitcost = 1;
+    int paced = 0;
+    int decode_threads = 1;
+    const char *decode_mode = "slice";
+
+    static const char *kwlist[] = {"path", "callback", "sample_fps", "out_w", "out_h",
+                                   "max_seconds", "export_bitcost", "paced",
+                                   "decode_threads", "decode_mode", nullptr};
+    if (!PyArg_ParseTupleAndKeywords(args, kwargs, "sO|diidiiis", (char **)kwlist,
+                                     &path, &callback, &sample_fps, &out_w, &out_h,
+                                     &max_seconds, &export_bitcost, &paced,
+                                     &decode_threads, &decode_mode))
+        return nullptr;
+    if (!PyCallable_Check(callback)) {
+        PyErr_SetString(PyExc_TypeError, "callback must be callable");
+        return nullptr;
+    }
+    if (decode_threads < 1) decode_threads = 1;
+    int thread_type = strcmp(decode_mode, "frame") == 0 ? FF_THREAD_FRAME : FF_THREAD_SLICE;
+
+    AVFormatContext *fmt_ctx = nullptr;
+    int open_ret;
+    Py_BEGIN_ALLOW_THREADS
+    open_ret = avformat_open_input(&fmt_ctx, path, nullptr, nullptr);
+    if (open_ret >= 0)
+        open_ret = avformat_find_stream_info(fmt_ctx, nullptr);
+    Py_END_ALLOW_THREADS
+    if (open_ret < 0) {
+        if (fmt_ctx) avformat_close_input(&fmt_ctx);
+        PyErr_SetString(PyExc_IOError, "Failed to open video stream");
+        return nullptr;
+    }
+
+    int stream_idx = av_find_best_stream(fmt_ctx, AVMEDIA_TYPE_VIDEO, -1, -1, nullptr, 0);
+    if (stream_idx < 0) {
+        avformat_close_input(&fmt_ctx);
+        PyErr_SetString(PyExc_IOError, "No video stream found");
+        return nullptr;
+    }
+    AVStream *st = fmt_ctx->streams[stream_idx];
+    if (st->codecpar->codec_id != AV_CODEC_ID_H264) {
+        avformat_close_input(&fmt_ctx);
+        PyErr_SetString(PyExc_ValueError, "read_video_stream currently supports H.264 only");
+        return nullptr;
+    }
+    const AVCodec *dec = avcodec_find_decoder(st->codecpar->codec_id);
+    if (!dec) {
+        avformat_close_input(&fmt_ctx);
+        PyErr_SetString(PyExc_IOError, "No H.264 decoder found");
+        return nullptr;
+    }
+
+    AVCodecContext *dec_ctx = avcodec_alloc_context3(dec);
+    avcodec_parameters_to_context(dec_ctx, st->codecpar);
+
+    ExportOpts xopts = {CVR_GRID_ALL, 0};
+    CvrTargetBitcostCtx target_ctx;
+    memset(&target_ctx, 0, sizeof(target_ctx));
+    target_ctx.magic = CVR_TARGET_BITCOST_MAGIC;
+    target_ctx.enabled = 0;  /* every frame may be retained: keep all bitcost */
+    dec_ctx->opaque = &target_ctx;
+
+    AVDictionary *opts = nullptr;
+    av_dict_set(&opts, "skip_loop_filter", "all", 0);
+    dec_ctx->thread_count = decode_threads;
+    dec_ctx->thread_type = thread_type;
+    dec_ctx->skip_loop_filter = AVDISCARD_ALL;
+    if (xopts.export_mv)
+        dec_ctx->flags2 |= AV_CODEC_FLAG2_EXPORT_MVS;
+    if (avcodec_open2(dec_ctx, dec, &opts) < 0) {
+        av_dict_free(&opts);
+        avcodec_free_context(&dec_ctx);
+        avformat_close_input(&fmt_ctx);
+        PyErr_SetString(PyExc_IOError, "Failed to open codec");
+        return nullptr;
+    }
+    av_dict_free(&opts);
+
+    StreamState s;
+    memset(&s, 0, sizeof(s));
+    s.callback = callback;
+    s.dec_ctx = dec_ctx;
+    s.stream_base = st->time_base;
+    AVRational fr = av_guess_frame_rate(fmt_ctx, st, nullptr);
+    if (fr.num <= 0 || fr.den <= 0) fr = st->r_frame_rate;
+    if (fr.num <= 0 || fr.den <= 0) fr = AVRational{30, 1};
+    s.frame_base = AVRational{fr.den, fr.num};
+    s.start_time = st->start_time == AV_NOPTS_VALUE ? 0 : st->start_time;
+    s.sample_fps = sample_fps;
+    s.next_sample_t = 0.0;
+    s.max_seconds = max_seconds;
+    s.out_w = out_w;
+    s.out_h = out_h;
+    s.export_bitcost = export_bitcost;
+    s.paced = paced;
+    s.last_fid = -1;
+    s.last_decoded_time_s = -1.0;
+
+    AVPacket *pkt = av_packet_alloc();
+    AVFrame *frame = av_frame_alloc();
+    int status = 1;  /* 1 continue, 0 stopped by callback/max_seconds, -1 error */
+    double wall0 = monotonic_seconds();
+    s.wall_start = wall0;
+
+    while (status > 0) {
+        int rr;
+        Py_BEGIN_ALLOW_THREADS
+        rr = av_read_frame(fmt_ctx, pkt);
+        Py_END_ALLOW_THREADS
+        if (rr < 0)
+            break;
+        if (pkt->stream_index == stream_idx) {
+            int ret = avcodec_send_packet(dec_ctx, pkt);
+            s.packets_submitted++;
+            while (ret >= 0 && status > 0) {
+                ret = avcodec_receive_frame(dec_ctx, frame);
+                if (ret == AVERROR(EAGAIN) || ret == AVERROR_EOF)
+                    break;
+                if (ret < 0)
+                    break;
+                status = stream_handle_frame(&s, frame);
+                av_frame_unref(frame);
+            }
+        }
+        av_packet_unref(pkt);
+    }
+    if (status > 0) {
+        avcodec_send_packet(dec_ctx, NULL);
+        while (status > 0) {
+            int ret = avcodec_receive_frame(dec_ctx, frame);
+            if (ret == AVERROR(EAGAIN) || ret == AVERROR_EOF || ret < 0)
+                break;
+            status = stream_handle_frame(&s, frame);
+            av_frame_unref(frame);
+        }
+    }
+    double wall1 = monotonic_seconds();
+    int active_thread_type = dec_ctx->active_thread_type;
+    int actual_threads = dec_ctx->thread_count;
+
+    av_frame_free(&frame);
+    av_packet_free(&pkt);
+    avcodec_free_context(&dec_ctx);
+    avformat_close_input(&fmt_ctx);
+
+    if (status < 0)
+        return nullptr;
+
+    PyObject *stats = PyDict_New();
+    if (!stats)
+        return nullptr;
+    PyObject *v;
+    /* Field names follow the 0.3.0 binary; the last four are extras. */
+    v = PyLong_FromLong(s.frames_decoded);   PyDict_SetItemString(stats, "decoded_frames", v);   Py_DECREF(v);
+    v = PyLong_FromLong(s.frames_exported);  PyDict_SetItemString(stats, "candidate_frames", v); Py_DECREF(v);
+    v = PyLong_FromLong(s.packets_submitted); PyDict_SetItemString(stats, "packets_submitted", v); Py_DECREF(v);
+    v = PyFloat_FromDouble(s.first_pts_s);   PyDict_SetItemString(stats, "first_pts_s", v);      Py_DECREF(v);
+    v = PyFloat_FromDouble(s.paced_sleep_s); PyDict_SetItemString(stats, "paced_sleep_s", v);    Py_DECREF(v);
+    v = PyLong_FromLong(active_thread_type); PyDict_SetItemString(stats, "active_thread_type", v); Py_DECREF(v);
+    v = PyLong_FromLong(actual_threads);     PyDict_SetItemString(stats, "actual_threads", v);   Py_DECREF(v);
+    v = PyFloat_FromDouble(s.last_decoded_time_s); PyDict_SetItemString(stats, "last_decoded_time_s", v); Py_DECREF(v);
+    v = PyFloat_FromDouble(wall1 - wall0);   PyDict_SetItemString(stats, "decode_wall_s", v);    Py_DECREF(v);
+    v = PyFloat_FromDouble(av_q2d(fr));      PyDict_SetItemString(stats, "fps", v);              Py_DECREF(v);
+    v = PyBool_FromLong(status == 0);        PyDict_SetItemString(stats, "stopped_early", v);    Py_DECREF(v);
+    v = PyUnicode_FromString(thread_type == FF_THREAD_FRAME ? "frame" : "slice");
+    PyDict_SetItemString(stats, "decode_mode", v); Py_DECREF(v);
+    return stats;
+}
+
 static PyMethodDef FastMethods[] = {
+    {"read_video_stream", (PyCFunction)read_video_stream, METH_VARARGS | METH_KEYWORDS,
+     "read_video_stream(path, callback, sample_fps=24, out_w=672, out_h=384, max_seconds=0, export_bitcost=1, paced=0, decode_threads=1, decode_mode=\"slice\") -> timing stats; H.264 only"},
     {"read_video_fast", (PyCFunction)read_video_fast, METH_VARARGS | METH_KEYWORDS,
-     "read_video_fast(path, thread_count=1, export_bitcost=0, thread_type='auto') -> list of frame metadata dicts"},
+     "read_video_fast(path, thread_count=1, export_bitcost=0, export_mv=0, thread_type='auto', bitcost_grid='all') -> list of frame metadata dicts"},
     {"read_video_fast_selected", (PyCFunction)read_video_fast_selected, METH_VARARGS | METH_KEYWORDS,
-     "read_video_fast_selected(path, frame_ids, thread_count=1, export_bitcost=0, thread_type='auto', keyframe_pts=None, export_pixels=0, out_w=0, out_h=0) -> selected frame metadata dicts"},
+     "read_video_fast_selected(path, frame_ids, thread_count=1, export_bitcost=0, export_mv=0, thread_type='auto', keyframe_pts=None, export_pixels=0, out_w=0, out_h=0, bitcost_grid='all') -> selected frame metadata dicts"},
     {"read_video_fast_selected_segment", (PyCFunction)read_video_fast_selected_segment, METH_VARARGS | METH_KEYWORDS,
-     "read_video_fast_selected_segment(path, frame_ids, seek_frame, end_frame, thread_count=1, export_bitcost=0, thread_type='auto', export_pixels=0, out_w=0, out_h=0) -> selected frame metadata dicts"},
+     "read_video_fast_selected_segment(path, frame_ids, seek_frame, end_frame, thread_count=1, export_bitcost=0, export_mv=0, thread_type='auto', export_pixels=0, out_w=0, out_h=0, bitcost_grid='all') -> selected frame metadata dicts"},
+    {"read_video_fast_selected_segment_pts", (PyCFunction)read_video_fast_selected_segment_pts, METH_VARARGS | METH_KEYWORDS,
+     "read_video_fast_selected_segment_pts(path, frame_ids, target_pts, seek_ts, thread_count=1, export_bitcost=0, export_mv=0, thread_type='auto', export_pixels=0, out_w=0, out_h=0, bitcost_grid='all') -> strict H.264 selected frame dicts"},
     {NULL, NULL, 0, NULL}
 };
 
