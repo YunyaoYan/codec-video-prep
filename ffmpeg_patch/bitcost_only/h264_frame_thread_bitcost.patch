@@ -1,0 +1,41 @@
+--- a/libavcodec/h264_slice.c
++++ b/libavcodec/h264_slice.c
+@@ -259,6 +259,38 @@
+     if (!pic->pps_buf)
+         goto fail;
+     pic->pps = (const PPS*)pic->pps_buf->data;
++
++    /* Frame threading publishes/ref-copies this picture before macroblock
++     * decoding. Allocate its collector now so all picture references share
++     * the same buffer when CABAC/CAVLC fills it later. Lazy allocation in the
++     * macroblock decoder leaves already-published copies with a NULL ref.
++     * Keep the legacy non-frame-threaded collector path unchanged.
++     */
++    if ((h->avctx->active_thread_type & FF_THREAD_FRAME) && !h->avctx->hwaccel) {
++        const size_t header_size = 8 * sizeof(int32_t);
++        const size_t mb_count = (size_t)h->mb_stride * h->mb_height;
++        const size_t sub_width = (size_t)h->mb_width * 4;
++        const size_t sub_height = (size_t)h->mb_height * 4;
++        const size_t size = header_size + mb_count * sizeof(int32_t) +
++                            sub_width * sub_height * sizeof(float);
++        int32_t *header;
++        av_assert0(!pic->bitcost_buf);
++        pic->bitcost_buf = av_buffer_allocz(size);
++        if (!pic->bitcost_buf) {
++            ret = AVERROR(ENOMEM);
++            goto fail;
++        }
++        /* H264MbBitCostMap version 2, shared with the existing collectors. */
++        header = (int32_t *)pic->bitcost_buf->data;
++        header[0] = MKBETAG('M', 'B', 'C', 'T');
++        header[1] = 2;
++        header[2] = h->mb_width;
++        header[3] = h->mb_height;
++        header[4] = h->mb_stride;
++        header[5] = sub_width;
++        header[6] = sub_height;
++        header[7] = sub_width;
++    }
+ 
+     pic->mb_width  = h->mb_width;
+     pic->mb_height = h->mb_height;

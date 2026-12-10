@@ -1,0 +1,439 @@
+diff --git a/include/dav1d/cvr_bitcost.h b/include/dav1d/cvr_bitcost.h
+new file mode 100644
+index 0000000..d83f585
+--- /dev/null
++++ b/include/dav1d/cvr_bitcost.h
+@@ -0,0 +1,54 @@
++/*
++ * Experimental codec-video-prep AV1 entropy-cost export contract.
++ *
++ * The map pointer is carried in Dav1dPicture.reserved[0], with its dav1d
++ * lifetime reference in reserved_ref[0]. Consumers must validate the header.
++ */
++#ifndef DAV1D_CVR_BITCOST_H
++#define DAV1D_CVR_BITCOST_H
++
++#include <stdint.h>
++
++#define DAV1D_CVR_BIT_COST_MAP_MAGIC UINT32_C(0x41563153) /* "AV1S" */
++#define DAV1D_CVR_BIT_COST_MAP_VERSION 2
++#define DAV1D_CVR_BIT_COST_FLAG_SHOW_EXISTING 1
++
++typedef struct Dav1dCvrBitCostMap {
++    uint32_t magic;
++    int32_t version;
++    uint32_t total_size;
++    int32_t coded_width;
++    int32_t coded_height;
++    int32_t sb_size_log2;
++    int32_t sb_width;
++    int32_t sb_height;
++    int32_t sb_stride;
++    int32_t sub_width;
++    int32_t sub_height;
++    int32_t sub_stride;
++    int32_t flags;
++    int32_t costs[];
++} Dav1dCvrBitCostMap;
++
++static inline int32_t *dav1d_cvr_sb_costs(Dav1dCvrBitCostMap *const map) {
++    return map->costs;
++}
++
++static inline const int32_t *dav1d_cvr_sb_costs_const(
++    const Dav1dCvrBitCostMap *const map)
++{
++    return map->costs;
++}
++
++static inline float *dav1d_cvr_sub_costs(Dav1dCvrBitCostMap *const map) {
++    return (float *)(map->costs + (uint64_t)map->sb_stride * map->sb_height);
++}
++
++static inline const float *dav1d_cvr_sub_costs_const(
++    const Dav1dCvrBitCostMap *const map)
++{
++    return (const float *)(map->costs +
++                           (uint64_t)map->sb_stride * map->sb_height);
++}
++
++#endif /* DAV1D_CVR_BITCOST_H */
+diff --git a/include/dav1d/meson.build b/include/dav1d/meson.build
+index 68faaf9..eb7319f 100644
+--- a/include/dav1d/meson.build
++++ b/include/dav1d/meson.build
+@@ -33,6 +33,7 @@ version_h_target = configure_file(input: 'version.h.in',
+ 
+ dav1d_api_headers = [
+     'common.h',
++    'cvr_bitcost.h',
+     'data.h',
+     'dav1d.h',
+     'headers.h',
+diff --git a/src/decode.c b/src/decode.c
+index eed9dfb..5b4307b 100644
+--- a/src/decode.c
++++ b/src/decode.c
+@@ -34,6 +34,7 @@
+ #include <inttypes.h>
+ 
+ #include "dav1d/data.h"
++#include "dav1d/cvr_bitcost.h"
+ 
+ #include "common/frame.h"
+ #include "common/intops.h"
+@@ -51,6 +52,117 @@
+ #include "src/thread_task.h"
+ #include "src/warpmv.h"
+ 
++static int64_t cvr_msac_position_bits(const MsacContext *const msac) {
++    /* buf_end is stable within a tile, so this position supports exact deltas. */
++    return (int64_t)(msac->buf_pos - msac->buf_end) * 8 - msac->cnt;
++}
++
++static void cvr_add_block_cost(Dav1dCvrBitCostMap *const map,
++                               const int bx4, const int by4,
++                               const int w4, const int h4,
++                               const int cost_bits)
++{
++    if (!map || cost_bits <= 0 || w4 <= 0 || h4 <= 0 || bx4 < 0 || by4 < 0)
++        return;
++
++    const int x1 = imin(bx4 + w4, map->sub_width);
++    const int y1 = imin(by4 + h4, map->sub_height);
++    const int cells = (x1 - bx4) * (y1 - by4);
++    if (cells <= 0)
++        return;
++
++    float *const sub = dav1d_cvr_sub_costs(map);
++    const float per_cell = (float)cost_bits / cells;
++    for (int y = by4; y < y1; y++)
++        for (int x = bx4; x < x1; x++)
++            sub[y * map->sub_stride + x] += per_cell;
++}
++
++static void cvr_finish_superblock(Dav1dCvrBitCostMap *const map,
++                                  const int bx4, const int by4,
++                                  const int sb_step, const int cost_bits)
++{
++    if (!map || cost_bits < 0 || sb_step <= 0)
++        return;
++
++    const int sb_x = bx4 / sb_step;
++    const int sb_y = by4 / sb_step;
++    if (sb_x < 0 || sb_x >= map->sb_width ||
++        sb_y < 0 || sb_y >= map->sb_height)
++        return;
++
++    dav1d_cvr_sb_costs(map)[sb_y * map->sb_stride + sb_x] = cost_bits;
++
++    const int x1 = imin(bx4 + sb_step, map->sub_width);
++    const int y1 = imin(by4 + sb_step, map->sub_height);
++    const int cells = (x1 - bx4) * (y1 - by4);
++    if (cells <= 0)
++        return;
++
++    float *const sub = dav1d_cvr_sub_costs(map);
++    float leaf_sum = 0.0f;
++    for (int y = by4; y < y1; y++)
++        for (int x = bx4; x < x1; x++)
++            leaf_sum += sub[y * map->sub_stride + x];
++
++    if (leaf_sum > cost_bits && leaf_sum > 0.0f) {
++        const float scale = (float)cost_bits / leaf_sum;
++        for (int y = by4; y < y1; y++)
++            for (int x = bx4; x < x1; x++)
++                sub[y * map->sub_stride + x] *= scale;
++    } else {
++        const float overhead = ((float)cost_bits - leaf_sum) / cells;
++        for (int y = by4; y < y1; y++)
++            for (int x = bx4; x < x1; x++)
++                sub[y * map->sub_stride + x] += overhead;
++    }
++}
++
++static int cvr_alloc_bitcost_map(Dav1dFrameContext *const f) {
++    f->cvr_bitcost_map = NULL;
++    if (!f->c->cvr_export_bitcost)
++        return 0;
++
++    const int coded_width = f->frame_hdr->width[0];
++    const int coded_height = f->frame_hdr->height;
++    const int sb_size_log2 = 6 + f->seq_hdr->sb128;
++    const int sb_size = 1 << sb_size_log2;
++    const int sb_width = (coded_width + sb_size - 1) >> sb_size_log2;
++    const int sb_height = (coded_height + sb_size - 1) >> sb_size_log2;
++    const int sub_width = (coded_width + 3) >> 2;
++    const int sub_height = (coded_height + 3) >> 2;
++    const size_t sb_count = (size_t)sb_width * sb_height;
++    const size_t sub_count = (size_t)sub_width * sub_height;
++    const size_t total_size = sizeof(Dav1dCvrBitCostMap) +
++                              sb_count * sizeof(int32_t) +
++                              sub_count * sizeof(float);
++    if (total_size > UINT32_MAX)
++        return DAV1D_ERR(ENOMEM);
++
++    Dav1dRef *const ref = dav1d_ref_create(ALLOC_PIC, total_size);
++    if (!ref)
++        return DAV1D_ERR(ENOMEM);
++    Dav1dCvrBitCostMap *const map = ref->data;
++    memset(map, 0, total_size);
++    map->magic = DAV1D_CVR_BIT_COST_MAP_MAGIC;
++    map->version = DAV1D_CVR_BIT_COST_MAP_VERSION;
++    map->total_size = (uint32_t)total_size;
++    map->coded_width = coded_width;
++    map->coded_height = coded_height;
++    map->sb_size_log2 = sb_size_log2;
++    map->sb_width = sb_width;
++    map->sb_height = sb_height;
++    map->sb_stride = sb_width;
++    map->sub_width = sub_width;
++    map->sub_height = sub_height;
++    map->sub_stride = sub_width;
++
++    f->sr_cur.p.reserved[0] = (uintptr_t)map;
++    f->sr_cur.p.reserved_ref[0] = (uintptr_t)ref;
++    f->cvr_bitcost_map = map;
++    return 0;
++}
++
+ static void init_quant_tables(const Dav1dSequenceHeader *const seq_hdr,
+                               const Dav1dFrameHeader *const frame_hdr,
+                               const int qidx, uint16_t (*dq)[3][2])
+@@ -737,6 +849,9 @@ static int decode_b(Dav1dTaskContext *const t,
+     const int has_chroma = f->cur.p.layout != DAV1D_PIXEL_LAYOUT_I400 &&
+                            (bw4 > ss_hor || t->bx & 1) &&
+                            (bh4 > ss_ver || t->by & 1);
++    const int cvr_collect = f->cvr_bitcost_map && t->frame_thread.pass != 2;
++    const int64_t cvr_bits_before = cvr_collect ?
++        cvr_msac_position_bits(&ts->msac) : 0;
+ 
+     if (t->frame_thread.pass == 2) {
+         if (b->intra) {
+@@ -2102,6 +2217,11 @@ static int decode_b(Dav1dTaskContext *const t,
+         }
+     }
+ 
++    if (cvr_collect) {
++        const int64_t delta = cvr_msac_position_bits(&ts->msac) - cvr_bits_before;
++        cvr_add_block_cost(f->cvr_bitcost_map, t->bx, t->by, w4, h4,
++                           delta > 0 ? (int)delta : 0);
++    }
+     return 0;
+ }
+ 
+@@ -2691,6 +2811,11 @@ int dav1d_decode_tile_sbrow(Dav1dTaskContext *const t) {
+     {
+         if (atomic_load_explicit(c->flush, memory_order_acquire))
+             return 1;
++        const int cvr_collect = f->cvr_bitcost_map && t->frame_thread.pass != 2;
++        const int cvr_bx4 = t->bx;
++        const int cvr_by4 = t->by;
++        const int64_t cvr_bits_before = cvr_collect ?
++            cvr_msac_position_bits(&ts->msac) : 0;
+         if (root_bl == BL_128X128) {
+             t->cur_sb_cdef_idx_ptr = t->lf_mask->cdef_idx;
+             t->cur_sb_cdef_idx_ptr[0] = -1;
+@@ -2757,6 +2882,12 @@ int dav1d_decode_tile_sbrow(Dav1dTaskContext *const t) {
+         }
+         if (decode_sb(t, root_bl, dav1d_intra_edge_tree[root_bl]))
+             return 1;
++        if (cvr_collect) {
++            const int64_t delta = cvr_msac_position_bits(&ts->msac) -
++                                  cvr_bits_before;
++            cvr_finish_superblock(f->cvr_bitcost_map, cvr_bx4, cvr_by4,
++                                  sb_step, delta > 0 ? (int)delta : 0);
++        }
+         if (t->bx & 16 || f->seq_hdr->sb128) {
+             t->a++;
+             t->lf_mask++;
+@@ -3309,6 +3440,7 @@ void dav1d_decode_frame_exit(Dav1dFrameContext *const f, int retval) {
+ 
+     dav1d_picture_unref_internal(&f->cur);
+     dav1d_thread_picture_unref(&f->sr_cur);
++    f->cvr_bitcost_map = NULL;
+     dav1d_cdf_thread_unref(&f->in_cdf);
+     if (f->frame_hdr && f->frame_hdr->refresh_context) {
+         if (f->out_cdf.progress)
+@@ -3572,6 +3704,9 @@ int dav1d_submit_frame(Dav1dContext *const c) {
+         dav1d_picture_ref(&f->cur, &f->sr_cur.p);
+     }
+ 
++    res = cvr_alloc_bitcost_map(f);
++    if (res < 0) goto error;
++
+     if (f->frame_hdr->width[0] != f->frame_hdr->width[1]) {
+         f->resize_step[0] = scale_fac(f->cur.p.w, f->sr_cur.p.p.w);
+         const int ss_hor = f->cur.p.layout != DAV1D_PIXEL_LAYOUT_I444;
+diff --git a/src/internal.h b/src/internal.h
+index 72f6560..cfa4485 100644
+--- a/src/internal.h
++++ b/src/internal.h
+@@ -31,6 +31,7 @@
+ #include <stdatomic.h>
+ 
+ #include "dav1d/data.h"
++#include "dav1d/cvr_bitcost.h"
+ 
+ typedef struct Dav1dFrameContext Dav1dFrameContext;
+ typedef struct Dav1dTileState Dav1dTileState;
+@@ -185,6 +186,7 @@ struct Dav1dContext {
+     int all_layers;
+     int max_spatial_id;
+     unsigned frame_size_limit;
++    int cvr_export_bitcost;
+     int strict_std_compliance;
+     int output_invisible_frames;
+     enum Dav1dInloopFilterType inloop_filters;
+@@ -220,6 +222,7 @@ struct Dav1dFrameContext {
+     Dav1dThreadPicture refp[7];
+     Dav1dPicture cur; // during block coding / reconstruction
+     Dav1dThreadPicture sr_cur; // after super-resolution upscaling
++    Dav1dCvrBitCostMap *cvr_bitcost_map;
+     Dav1dRef *mvs_ref;
+     refmvs_temporal_block *mvs, *ref_mvs[7];
+     Dav1dRef *ref_mvs_ref[7];
+diff --git a/src/lib.c b/src/lib.c
+index 3807efd..681be37 100644
+--- a/src/lib.c
++++ b/src/lib.c
+@@ -84,6 +84,7 @@ COLD void dav1d_default_settings(Dav1dSettings *const s) {
+     s->output_invisible_frames = 0;
+     s->inloop_filters = DAV1D_INLOOPFILTER_ALL;
+     s->decode_frame_type = DAV1D_DECODEFRAMETYPE_ALL;
++    memset(s->reserved, 0, sizeof(s->reserved));
+ }
+ 
+ static void close_internal(Dav1dContext **const c_out, int flush);
+@@ -170,6 +171,7 @@ COLD int dav1d_open(Dav1dContext **const c_out, const Dav1dSettings *const s) {
+     c->operating_point = s->operating_point;
+     c->all_layers = s->all_layers;
+     c->frame_size_limit = s->frame_size_limit;
++    c->cvr_export_bitcost = s->reserved[0] == 1;
+     c->strict_std_compliance = s->strict_std_compliance;
+     c->output_invisible_frames = s->output_invisible_frames;
+     c->inloop_filters = s->inloop_filters;
+diff --git a/src/obu.c b/src/obu.c
+index 78d652b..0983753 100644
+--- a/src/obu.c
++++ b/src/obu.c
+@@ -31,6 +31,7 @@
+ #include <limits.h>
+ #include <stdio.h>
+ 
++#include "dav1d/cvr_bitcost.h"
+ #include "dav1d/data.h"
+ 
+ #include "common/frame.h"
+@@ -1598,6 +1599,10 @@ ptrdiff_t dav1d_parse_obus(Dav1dContext *const c, Dav1dData *const in) {
+                                          c->mastering_display, c->mastering_display_ref,
+                                          c->itut_t35, c->itut_t35_ref, c->n_itut_t35,
+                                          &in->m);
++                if (c->cvr_export_bitcost &&
++                    dav1d_picture_reset_cvr_bitcost(
++                        &c->out.p, DAV1D_CVR_BIT_COST_FLAG_SHOW_EXISTING) < 0)
++                    goto error;
+                 // Must be removed from the context after being attached to the frame
+                 dav1d_ref_dec(&c->itut_t35_ref);
+                 c->itut_t35 = NULL;
+@@ -1652,6 +1657,14 @@ ptrdiff_t dav1d_parse_obus(Dav1dContext *const c, Dav1dData *const in) {
+                                          c->mastering_display, c->mastering_display_ref,
+                                          c->itut_t35, c->itut_t35_ref, c->n_itut_t35,
+                                          &in->m);
++                if (c->cvr_export_bitcost &&
++                    dav1d_picture_reset_cvr_bitcost(
++                        &out_delayed->p,
++                        DAV1D_CVR_BIT_COST_FLAG_SHOW_EXISTING) < 0)
++                {
++                    pthread_mutex_unlock(&c->task_thread.lock);
++                    goto error;
++                }
+                 // Must be removed from the context after being attached to the frame
+                 dav1d_ref_dec(&c->itut_t35_ref);
+                 c->itut_t35 = NULL;
+diff --git a/src/picture.c b/src/picture.c
+index 94365bc..0777af6 100644
+--- a/src/picture.c
++++ b/src/picture.c
+@@ -33,6 +33,8 @@
+ #include <stdlib.h>
+ #include <string.h>
+ 
++#include "dav1d/cvr_bitcost.h"
++
+ #include "common/intops.h"
+ #include "common/validate.h"
+ 
+@@ -245,6 +247,39 @@ int dav1d_picture_alloc_copy(Dav1dContext *const c, Dav1dPicture *const dst, con
+                              src->itut_t35, src->itut_t35_ref, src->n_itut_t35,
+                              &src->m);
+ 
++    if (src->reserved_ref[0]) {
++        Dav1dRef *const cvr_ref = (Dav1dRef *)src->reserved_ref[0];
++        dav1d_ref_inc(cvr_ref);
++        dst->reserved[0] = src->reserved[0];
++        dst->reserved_ref[0] = src->reserved_ref[0];
++    }
++
++    return 0;
++}
++
++int dav1d_picture_reset_cvr_bitcost(Dav1dPicture *const p, const int flags) {
++    if (!p->reserved[0] || !p->reserved_ref[0])
++        return 0;
++
++    const Dav1dCvrBitCostMap *const old_map =
++        (const Dav1dCvrBitCostMap *)p->reserved[0];
++    if (old_map->magic != DAV1D_CVR_BIT_COST_MAP_MAGIC ||
++        old_map->version != DAV1D_CVR_BIT_COST_MAP_VERSION ||
++        old_map->total_size < sizeof(*old_map))
++        return DAV1D_ERR(EINVAL);
++
++    Dav1dRef *const ref = dav1d_ref_create(ALLOC_PIC, old_map->total_size);
++    if (!ref)
++        return DAV1D_ERR(ENOMEM);
++    Dav1dCvrBitCostMap *const map = ref->data;
++    memcpy(map, old_map, sizeof(*map));
++    memset(map->costs, 0, old_map->total_size - sizeof(*map));
++    map->flags = flags;
++
++    Dav1dRef *old_ref = (Dav1dRef *)p->reserved_ref[0];
++    dav1d_ref_dec(&old_ref);
++    p->reserved[0] = (uintptr_t)map;
++    p->reserved_ref[0] = (uintptr_t)ref;
+     return 0;
+ }
+ 
+@@ -263,6 +298,8 @@ void dav1d_picture_ref(Dav1dPicture *const dst, const Dav1dPicture *const src) {
+     if (src->content_light_ref) dav1d_ref_inc(src->content_light_ref);
+     if (src->mastering_display_ref) dav1d_ref_inc(src->mastering_display_ref);
+     if (src->itut_t35_ref) dav1d_ref_inc(src->itut_t35_ref);
++    if (src->reserved_ref[0])
++        dav1d_ref_inc((Dav1dRef *)src->reserved_ref[0]);
+     *dst = *src;
+ }
+ 
+@@ -312,6 +349,10 @@ void dav1d_picture_unref_internal(Dav1dPicture *const p) {
+     dav1d_ref_dec(&p->content_light_ref);
+     dav1d_ref_dec(&p->mastering_display_ref);
+     dav1d_ref_dec(&p->itut_t35_ref);
++    if (p->reserved_ref[0]) {
++        Dav1dRef *cvr_ref = (Dav1dRef *)p->reserved_ref[0];
++        dav1d_ref_dec(&cvr_ref);
++    }
+     memset(p, 0, sizeof(*p));
+     dav1d_data_props_set_defaults(&p->m);
+ }
+diff --git a/src/picture.h b/src/picture.h
+index 88aee08..ebe316e 100644
+--- a/src/picture.h
++++ b/src/picture.h
+@@ -101,6 +101,8 @@ int dav1d_default_picture_alloc(Dav1dPicture *p, void *cookie);
+ void dav1d_default_picture_release(Dav1dPicture *p, void *cookie);
+ void dav1d_picture_unref_internal(Dav1dPicture *p);
+ 
++int dav1d_picture_reset_cvr_bitcost(Dav1dPicture *p, int flags);
++
+ struct itut_t35_ctx_context {
+     Dav1dITUTT35 *itut_t35;
+     size_t n_itut_t35;

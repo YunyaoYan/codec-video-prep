@@ -1,6 +1,21 @@
 recursive-include src/codec_video_prep/libs *.so*
 include native/cv_reader_fast.cpp
+include native/cv_reader_stream.h
 recursive-include ffmpeg_patch *
 include ffmpeg/ffmpeg-snapshot.tar.bz2
 include scripts/build_patched_ffmpeg.sh
+include scripts/build_inference_wheels.sh
 include build_pixel_ffmpeg.sh
+include configs/common.yaml
+recursive-include configs/presets *.yaml
+recursive-include configs/migrations *.yaml
+include scripts/demo_h264_streaming.py
+include scripts/validate_h264_frame_streaming.py
+include docs/h264_frame_streaming.md
+
+include docs/inference_wheel_guide_zh.md
+include examples/prepare_for_inference.py
+recursive-include third_party/licenses *.txt
+include tests/native_bgr_guard.c
+recursive-include tests/fixtures *.json *.mp4
+recursive-include tests/regression *.json

@@ -2,13 +2,13 @@
 requires = [
     "setuptools>=61.0",
     "wheel",
-    "numpy",
+    "numpy>=1.23,<2.0",
 ]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "codec-video-prep"
-version = "0.2.5"
+version = "0.3.1"
 description = "Codec-aware video preprocessing for training and inference"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -23,7 +23,6 @@ classifiers = [
     "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
-    "Programming Language :: Python :: 3.13",
     "Programming Language :: C++",
     "Topic :: Multimedia :: Video",
     "Topic :: Scientific/Engineering :: Artificial Intelligence",
@@ -32,9 +31,11 @@ dependencies = [
     "numpy>=1.23,<2.0",
     "opencv-python-headless<4.12",
     "Pillow",
+    "PyYAML>=6.0,<7.0",
 ]
 
 [project.scripts]
+codec-video-prep-infer = "codec_video_prep.inference:main"
 codec-video-prep = "codec_video_prep.cli:main"
 codec-video-prep-doctor = "codec_video_prep.doctor:main"
 cv-preinfer = "compressed_video_preinfer.cli:main"

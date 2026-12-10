@@ -3,6 +3,7 @@
 """Top-k block selector used by the bitcost readiness pipeline."""
 
 from typing import Any, Dict, List, Optional, Tuple
+import time
 
 import numpy as np
 
@@ -32,6 +33,8 @@ def process_group_topk_2x2(
     event_aggregation: bool = False,
     event_aggregation_bins: int = 4,
     event_aggregation_min_blocks: int = 8,
+    temporal_pack_order: bool = False,
+    build_keep_patch_mask: bool = True,
 ) -> Tuple[Dict[str, Any], np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     p = int(patch)
     b = int(max(1, int(block_size)))
@@ -44,7 +47,7 @@ def process_group_topk_2x2(
     s_full = int(hb * wb)
     bwb = int(wb // b)
     pz = np.zeros((p, p, 3), dtype=np.uint8)
-    keep_patch_mask = np.zeros((len(group_frames_bgr), hb, wb), dtype=np.uint8)
+    keep_patch_mask = np.zeros((len(group_frames_bgr), hb, wb), dtype=np.uint8) if build_keep_patch_mask else None
 
     if good_mask is None:
         good_mask = [not frame_is_bad(fr) for fr in group_frames_bgr]
@@ -81,9 +84,11 @@ def process_group_topk_2x2(
             patches_list.append(extract_patch_bgr(iframe_bgr, ph, pw, patch=p))
             src_pos_list.append([iframe_fid, int(ph), int(pw)])
             src_fid_list.append(iframe_fid)
-            keep_patch_mask[anchor_idx, int(ph), int(pw)] = 1
+            if keep_patch_mask is not None:
+                keep_patch_mask[anchor_idx, int(ph), int(pw)] = 1
 
     scores_all: List[np.ndarray] = []
+    topk_start = time.perf_counter()
     t_all: List[np.ndarray] = []
     idx_all: List[np.ndarray] = []
     for t in range(len(group_frames_bgr)):
@@ -159,7 +164,6 @@ def process_group_topk_2x2(
             topk_idx = np.argpartition(-scores_cat, kth=k - 1)[:k]
         else:
             topk_idx = np.arange(len(scores_cat))
-        topk_idx = topk_idx[np.argsort(-scores_cat[topk_idx])]
         if topk_idx.size > 0:
             selected_score_sum = float(scores_cat[topk_idx].sum())
             selected_score_mean = float(scores_cat[topk_idx].mean())
@@ -172,6 +176,8 @@ def process_group_topk_2x2(
             selected_scores_by_frame.setdefault(tt, []).append(float(scores_cat[j]))
         for tt in selected_blocks_by_frame:
             selected_blocks_by_frame[tt].sort(key=lambda x: (x[0], x[1]))
+    topk_select_sec = float(time.perf_counter() - topk_start)
+    canvas_fill_start = time.perf_counter()
 
     for t in range(len(group_frames_bgr)):
         if t == anchor_idx:
@@ -185,7 +191,8 @@ def process_group_topk_2x2(
                 patches_list.append(extract_patch_bgr(fr_bgr, ph, pw, patch=p))
                 src_pos_list.append([pfid, int(ph), int(pw)])
                 src_fid_list.append(pfid)
-                keep_patch_mask[t, int(ph), int(pw)] = 1
+                if keep_patch_mask is not None:
+                    keep_patch_mask[t, int(ph), int(pw)] = 1
 
     n_raw = len(patches_list)
     if n_raw % block_patch_count != 0:
@@ -201,7 +208,10 @@ def process_group_topk_2x2(
         fid = bs[0][0]
         if fid >= 0:
             is_anchor_block = int(start_i) < int(s_full)
-            sort_key = (0 if is_anchor_block else 1, int(fid), int(bs[0][1] // b), int(bs[0][2] // b))
+            if bool(temporal_pack_order):
+                sort_key = (int(fid), 0 if is_anchor_block else 1, int(bs[0][1] // b), int(bs[0][2] // b))
+            else:
+                sort_key = (0 if is_anchor_block else 1, int(fid), int(bs[0][1] // b), int(bs[0][2] // b))
             valid_blocks.append((sort_key, bp, bs, bf))
     valid_blocks.sort(key=lambda x: x[0])
 
@@ -243,11 +253,17 @@ def process_group_topk_2x2(
         "selected_block_score_mean": float(selected_score_mean),
         "selected_block_score_density": float(selected_score_sum) / float(max(1, len(group_frame_ids))),
         "selected_blocks_per_frame": {str(int(k)): int(len(v)) for k, v in selected_blocks_by_frame.items()},
+        "timing_sec": {
+            "topk_select": float(topk_select_sec),
+            "canvas_fill": float(time.perf_counter() - canvas_fill_start),
+        },
         "selected_block_score_sum_per_frame": {
             str(int(k)): float(sum(float(x) for x in selected_scores_by_frame.get(k, [])))
             for k in selected_blocks_by_frame.keys()
         },
     }
+    if bool(temporal_pack_order):
+        meta["temporal_pack_order"] = True
     if event_debug is not None:
         meta["event_aggregation"] = True
         meta["event_aggregation_debug"] = event_debug
@@ -260,7 +276,7 @@ def process_group_topk_2x2(
         })
     return (
         meta,
-        keep_patch_mask.astype(np.uint8),
+        keep_patch_mask.astype(np.uint8) if keep_patch_mask is not None else np.zeros((0, hb, wb), dtype=np.uint8),
         images_rgb.astype(np.uint8),
         patch_pos.astype(np.int32),
         np.asarray(src_pos_list, dtype=np.int32),
@@ -269,3 +285,17 @@ def process_group_topk_2x2(
 
 
 selectors.register("topk_2x2_bitcost", process_group_topk_2x2)
+
+
+def process_group_topk_2x2_direct_canvas(*args: Any, **kwargs: Any):
+    """Compatibility entry point for direct-canvas callers.
+
+    The selector now avoids score-order sorting and can skip keep-mask
+    construction. Canvas allocation remains centralized in the established
+    packer so the byte-level output contract stays unchanged.
+    """
+    kwargs.setdefault("build_keep_patch_mask", False)
+    return process_group_topk_2x2(*args, **kwargs)
+
+
+selectors.register("topk_2x2_direct_canvas", process_group_topk_2x2_direct_canvas)

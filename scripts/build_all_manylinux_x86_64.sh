@@ -3,7 +3,7 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 OUT="${X86_64_WHEELHOUSE:-$ROOT/wheelhouse_x86_64}"
-PY_TAGS="${PY_TAGS:-cp310-cp310 cp311-cp311 cp312-cp312 cp313-cp313}"
+PY_TAGS="${PY_TAGS:-cp310-cp310 cp311-cp311}"
 FFMPEG_BUILD_SCRIPT="${FFMPEG_BUILD_SCRIPT:-build_pixel_ffmpeg.sh}"
 
 rm -rf "$OUT"

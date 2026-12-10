@@ -16,4 +16,25 @@ def __getattr__(name):
         from .api import PreinferResult
 
         return PreinferResult
+    if name == "InferenceResult":
+        from .inference import InferenceResult
+        return InferenceResult
     raise AttributeError(name)
+
+
+def prepare_video(*args, **kwargs):
+    from .inference import prepare_video as run
+    return run(*args, **kwargs)
+
+
+def load_inference_result(out_dir):
+    from .inference import load_inference_result as load
+    return load(out_dir)
+
+
+def build_inference_config(*args, **kwargs):
+    from .inference import build_inference_config as build
+    return build(*args, **kwargs)
+
+
+__all__ += ["prepare_video", "load_inference_result", "build_inference_config", "InferenceResult"]

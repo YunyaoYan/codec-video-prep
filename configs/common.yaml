@@ -1,0 +1,74 @@
+schema_version: 1
+override_policy: open
+
+pipeline:
+  strategy: null
+  random_seed: 0
+
+input:
+  video: null
+
+sampling:
+  mode: uniform_count
+  sample_fps: 4.0
+  num_frames: 512
+  avoid_keyframes: true
+  pkt_peak_bin_sec: 0.5
+  pkt_peak_cap: 128
+  pkt_peak_per_sec: 1.0
+  pkt_peak_neighbor: 0
+  pkt_peak_smooth_bins: 1
+
+decode:
+  backend: cv_reader_pixels
+  mode: sequential
+  index_cache_dir: ""
+  sparse_switch_margin: 0.90
+  sparse_seek_overhead_packets: 64.0
+  sparse_merge_gap_packets: 0
+  thread_type: slice
+  threads: 1
+  disable_target_only: false
+  two_stage_pixels: false
+  parallel_decode_cv_reader: false
+  parallel_segments: 0
+  threads_per_segment: 4
+  segment_guard_frames: 30
+
+score:
+  bitcost_grid: adaptive
+  iframe_clip_mode: none
+  iframe_clip_percentile: 95.0
+
+geometry:
+  patch: 14
+  block_size: 2
+  max_pixels: 153664
+  images_per_group: 4
+
+grouping:
+  group_size: 32
+  min_group_frames: 8
+  max_group_frames: 64
+  target_canvas: 0
+
+output:
+  root: outputs
+  run_name: "{preset}-{input_stem}-{config_hash8}"
+  canvas_format: jpg
+  save_mask_video: false
+  save_resolved_config: true
+  save_run_manifest: true
+
+profiler:
+  enabled: false
+  stage_timers: true
+  resource_sampling_ms: 100
+
+error_policy:
+  missing_frame: fail
+  ambiguous_frame: fail
+  substitution: forbid
+  corrupt_video: fail
+
+strategy: {}

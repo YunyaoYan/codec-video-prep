@@ -1,0 +1,21 @@
+schema_version: 1
+preset_name: readiness_uniform512
+
+pipeline:
+  strategy: readiness
+
+strategy:
+  readiness:
+    sum_threshold: 0.0
+    sum_threshold_mode: auto
+    norm_sum_threshold: 2250000.0
+    adaptive_anchor: false
+    adaptive_anchor_w_center: 0.7
+    adaptive_anchor_w_low_bc: 0.3
+    adaptive_gop: false
+    adaptive_gop_gamma: 0.0
+    adaptive_gop_percentile: 75.0
+    event_aggregation: false
+    event_aggregation_bins: 4
+    event_aggregation_min_blocks: 8
+    temporal_pack_order: false

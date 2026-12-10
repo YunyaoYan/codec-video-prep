@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """Frame resize, padding, and normalization helpers."""
 
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 
@@ -58,6 +58,7 @@ def prepare_frames(
     block_size: int = 2,
     max_pixels: int = 150000,
     no_resize: bool = False,
+    target_resize_hw: Optional[Tuple[int, int]] = None,
 ) -> Tuple[List[np.ndarray], int, int, int, int]:
     if not frames_bgr:
         raise RuntimeError("prepare_frames received no frames")
@@ -65,16 +66,23 @@ def prepare_frames(
     p = int(patch)
     b = int(max(1, int(block_size)))
     factor = b * p
-    h0, w0 = frames_bgr[0].shape[:2]
-    resize_h, resize_w, _, _, _, _ = resolve_prepared_frame_geometry(
-        height=int(h0),
-        width=int(w0),
-        patch=int(patch),
-        max_dim=int(max_dim),
-        block_size=int(block_size),
-        max_pixels=int(max_pixels),
-        no_resize=bool(no_resize),
-    )
+    if target_resize_hw is None:
+        h0, w0 = frames_bgr[0].shape[:2]
+        resize_h, resize_w, _, _, _, _ = resolve_prepared_frame_geometry(
+            height=int(h0),
+            width=int(w0),
+            patch=int(patch),
+            max_dim=int(max_dim),
+            block_size=int(block_size),
+            max_pixels=int(max_pixels),
+            no_resize=bool(no_resize),
+        )
+    else:
+        resize_h, resize_w = [int(value) for value in target_resize_hw]
+        if resize_h <= 0 or resize_w <= 0:
+            raise ValueError(
+                f"target_resize_hw must be positive, got {(resize_h, resize_w)}"
+            )
 
     resized = [_resize_bgr(fr, int(resize_h), int(resize_w)) for fr in frames_bgr]
     out: List[np.ndarray] = []

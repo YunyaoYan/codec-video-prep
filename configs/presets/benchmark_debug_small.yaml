@@ -1,0 +1,23 @@
+schema_version: 1
+preset_name: benchmark_debug_small
+
+pipeline:
+  strategy: fixed
+
+sampling:
+  mode: uniform_count
+  num_frames: 32
+
+grouping:
+  group_size: 8
+  min_group_frames: 1
+  max_group_frames: 8
+
+output:
+  canvas_format: png
+
+profiler:
+  enabled: true
+
+strategy:
+  fixed: {}
