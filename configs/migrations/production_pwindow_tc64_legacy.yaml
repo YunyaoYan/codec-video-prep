@@ -1,0 +1,86 @@
+migration_version: 1
+name: production_pwindow_tc64
+preset: production_pwindow_tc64
+legacy_entrypoint: python -m codec_selector.core.cli
+
+legacy_args:
+  - --frame_sampling_mode
+  - uniform_count
+  - --num_sampled_frames
+  - "512"
+  - --grouping_mode
+  - pwindow
+  - --patch
+  - "16"
+  - --block_size
+  - "3"
+  - --max_pixels
+  - "200000"
+  - --target_canvas
+  - "64"
+  - --images_per_group
+  - "4"
+  - --canvas_format
+  - jpg
+  - --bitcost_grid
+  - sub
+  - --decode_backend
+  - cv_reader_pixels
+  - --parallel_segments
+  - "4"
+  - --threads_per_segment
+  - "1"
+  - --pwindow_windows
+  - "3"
+  - --pwindow_min_groups
+  - "12"
+  - --pwindow_max_groups
+  - "45"
+  - --pwindow_dilate_radius
+  - "1"
+  - --pwindow_fill_canvas
+  - --pwindow_order
+  - anchor_first
+  - --pwindow_anchor_policy
+  - start
+  - --pwindow_window_mode
+  - uniform
+  - --no-pwindow_compress_filler_timestamps
+
+compare_fields:
+  - frame_sampling_mode
+  - sample_fps
+  - num_sampled_frames
+  - avoid_keyframes
+  - grouping_mode
+  - target_canvas
+  - images_per_group
+  - patch
+  - block_size
+  - max_pixels
+  - bitcost_grid
+  - canvas_format
+  - decode_backend
+  - decode_mode
+  - parallel_decode_cv_reader
+  - parallel_segments
+  - threads_per_segment
+  - two_stage_pixels
+  - pwindow_segments
+  - pwindow_windows
+  - pwindow_min_groups
+  - pwindow_max_groups
+  - pwindow_dilate_radius
+  - pwindow_decay
+  - pwindow_score_agg
+  - pwindow_norm_low
+  - pwindow_norm_high
+  - pwindow_fill_canvas
+  - pwindow_compress_filler_timestamps
+  - pwindow_order
+  - pwindow_anchor_policy
+  - pwindow_window_mode
+  - pwindow_energy_floor
+  - save_mask_video
+  - save_reconstruction_payload
+  - save_lost_info_report

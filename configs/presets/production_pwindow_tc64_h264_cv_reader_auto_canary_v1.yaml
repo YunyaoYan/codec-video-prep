@@ -1,0 +1,56 @@
+schema_version: 1
+preset_name: production_pwindow_tc64_h264_cv_reader_auto_canary_v1
+override_policy: production
+
+pipeline:
+  strategy: pwindow
+
+sampling:
+  mode: uniform_count
+  sample_fps: 4.0
+  num_frames: 512
+  avoid_keyframes: false
+
+decode:
+  backend: cv_reader_pixels
+  mode: auto
+  parallel_decode_cv_reader: false
+  parallel_segments: 0
+  threads_per_segment: 1
+  two_stage_pixels: false
+
+score:
+  bitcost_grid: sub
+
+geometry:
+  patch: 16
+  block_size: 3
+  max_pixels: 200000
+  images_per_group: 4
+
+grouping:
+  target_canvas: 64
+
+output:
+  canvas_format: jpg
+  save_mask_video: false
+  save_reconstruction_payload: false
+  save_lost_info_report: true
+
+strategy:
+  pwindow:
+    segments: 0
+    windows: 3
+    min_groups: 12
+    max_groups: 45
+    dilate_radius: 1
+    decay: 0.85
+    score_agg: max
+    norm_low: 1.0
+    norm_high: 99.0
+    fill_canvas: true
+    compress_filler_timestamps: false
+    order: anchor_first
+    anchor_policy: start
+    window_mode: uniform
+    energy_floor: 0.000001

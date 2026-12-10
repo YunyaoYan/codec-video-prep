@@ -1,0 +1,66 @@
+schema_version: 1
+preset_name: production_rdo_prewarm_tc64
+override_policy: production
+
+pipeline:
+  strategy: rdo_event_sparse_gop
+
+sampling:
+  mode: uniform_count
+  num_frames: 512
+  avoid_keyframes: false
+
+decode:
+  backend: cv_reader_pixels
+  parallel_segments: 0
+  threads_per_segment: 4
+
+score:
+  bitcost_grid: sub
+
+geometry:
+  patch: 16
+  block_size: 3
+  max_pixels: 200000
+  images_per_group: 4
+
+grouping:
+  target_canvas: 64
+
+output:
+  canvas_format: jpg
+  save_reconstruction_payload: false
+  save_lost_info_report: true
+
+strategy:
+  rdo_event_sparse_gop:
+    full_scan_sampling: false
+    use_sampled_gap_anchor: true
+    max_anchor_gap_sampled: 16
+    min_anchor_gap_sampled: 4
+    anchor_target_count: 32
+    anchor_min_count: 24
+    anchor_max_count: 40
+    anchor_budget_mode: sampled_gap_budget
+    p_reservoir_enable: true
+    p_reservoir_multiplier: 1.0
+    p_reservoir_max_patches: 256
+    p_reservoir_min_score_ratio: 0.0
+    dense_pack: true
+    rdo_pack: true
+    global_max_canvas: 64
+    max_canvas_per_group: 8
+    anchor_canvas_count: 0
+    anchor_canvas_ratio: 0.0
+    temporal_order: legacy
+    layout_order: gain
+    lambda_threshold: 0.0
+    objective: absolute_gain
+    adaptive_canvas_budget: false
+    canvas_base_count: 64
+    canvas_min_count: 32
+    canvas_max_count: 160
+    dense_min_anchor_canvas_ratio: 0.0
+    replace_filler_with_residual: true
+    filler_policy: same_frame_high_score,same_gop_high_score,anchor_same_position,uniform_coverage
+    allow_cross_gop_filler: false

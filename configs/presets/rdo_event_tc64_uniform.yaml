@@ -1,0 +1,35 @@
+schema_version: 1
+preset_name: rdo_event_tc64_uniform
+
+pipeline:
+  strategy: rdo_event_sparse_gop
+
+geometry:
+  patch: 16
+  block_size: 3
+  max_pixels: 200000
+
+grouping:
+  target_canvas: 64
+
+strategy:
+  rdo_event_sparse_gop:
+    full_scan_sampling: false
+    full_scan_stride: 1
+    full_scan_max_frames: 0
+    dense_pack: true
+    rdo_pack: true
+    global_max_canvas: 64
+    max_canvas_per_group: 8
+    anchor_canvas_count: 16
+    anchor_canvas_ratio: 0.0
+    temporal_order: strict_gop
+    layout_order: source_time
+    lambda_threshold: 0.0
+    adaptive_canvas_budget: false
+    canvas_base_count: 64
+    canvas_min_count: 32
+    canvas_max_count: 160
+    dense_min_anchor_canvas_ratio: 0.0
+    filler_policy: same_frame_high_score,same_gop_high_score,anchor_same_position,uniform_coverage
+    allow_cross_gop_filler: false

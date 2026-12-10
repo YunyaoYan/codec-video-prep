@@ -1,0 +1,25 @@
+schema_version: 1
+preset_name: pwindow_tc128_train
+
+pipeline:
+  strategy: pwindow
+
+grouping:
+  target_canvas: 128
+
+strategy:
+  pwindow:
+    segments: 0
+    windows: 3
+    min_groups: 24
+    max_groups: 240
+    dilate_radius: 1
+    decay: 0.85
+    score_agg: max
+    norm_low: 1.0
+    norm_high: 99.0
+    fill_canvas: true
+    order: anchor_first
+    anchor_policy: mid
+    window_mode: uniform
+    energy_floor: 0.000001

@@ -71,6 +71,7 @@ venv.bak/
 
 # Project-specific
 build_ffmpeg_install/
+build_dav1d_install/
 wheelhouse/
 wheelhouse_*/
 src/codec_video_prep/libs/
@@ -80,6 +81,7 @@ src/compressed_video_preinfer/libs/
 analysis_data.csv
 *.npy
 *.mp4
+!tests/fixtures/codec/*.mp4
 *.avi
 *.mkv
 

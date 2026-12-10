@@ -6,12 +6,15 @@ import os
 import json
 import math
 import time
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 from concurrent.futures import ProcessPoolExecutor, as_completed
 
 import numpy as np
 import cv2
+
+from codec_selector.contracts import FrameRef
 
 try:
     from cv_reader_fast import read_video_fast as _read_video_fast
@@ -77,6 +80,78 @@ from .scoring import (
 )
 
 
+def _env_flag(name: str) -> bool:
+    return str(os.environ.get(name, "")).strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _call_legacy_read_video_cb(cv_api: Any, video_path: str, cb: Any, *args: Any) -> None:
+    """Call legacy read_video_cb across 8-arg and 9-arg extension builds."""
+    try:
+        cv_api.read_video_cb(str(video_path), cb, *args, 1)
+    except TypeError as exc:
+        message = str(exc)
+        if "argument" not in message and "positional" not in message:
+            raise
+        cv_api.read_video_cb(str(video_path), cb, *args)
+
+
+def _legacy_cv_reader_fetch_bitcost(video_path: str, frame_ids: List[int], wanted_keys: set[str]) -> List[Dict[str, Any]]:
+    """Fetch bitcost through the old cv_reader API for legacy-exact comparisons."""
+    try:
+        from cv_reader import api as cv_api  # type: ignore
+    except ImportError as exc:
+        raise RuntimeError("CVR_LEGACY_EXACT_BACKEND=1 requires the legacy cv_reader package") from exc
+
+    if not hasattr(cv_api, "read_video_cb"):
+        raise RuntimeError("legacy cv_reader.read_video_cb is not available")
+
+    frame_ids = [int(x) for x in frame_ids]
+    if not frame_ids:
+        return []
+
+    pos_map: Dict[int, List[int]] = {}
+    for i, fid in enumerate(frame_ids):
+        pos_map.setdefault(int(fid), []).append(int(i))
+
+    out: List[Optional[Dict[str, Any]]] = [None] * len(frame_ids)
+    max_fid = int(max(frame_ids))
+
+    def all_done() -> bool:
+        return all(not q for q in pos_map.values())
+
+    def cb(d: Dict[str, Any]) -> bool:
+        idx = int(d.get("frame_idx", -1))
+        if idx in pos_map and pos_map[idx]:
+            j = pos_map[idx].pop(0)
+            out_item: Dict[str, Any] = {"frame_idx": idx}
+            if "sub_mb_bit_cost" in wanted_keys and "sub_mb_bit_cost" in d:
+                out_item["sub_mb_bit_cost"] = np.asarray(d["sub_mb_bit_cost"])
+            if "mb_bit_cost" in wanted_keys and "mb_bit_cost" in d:
+                out_item["mb_bit_cost"] = np.asarray(d["mb_bit_cost"])
+            if "ctu_bit_cost" in wanted_keys and "ctu_bit_cost" in d:
+                out_item["ctu_bit_cost"] = np.asarray(d["ctu_bit_cost"])
+            if "pict_type" in d:
+                out_item["pict_type"] = d["pict_type"]
+            out[j] = out_item
+        return not all_done()
+
+    _call_legacy_read_video_cb(cv_api, str(video_path), cb, 1, max_fid + 1, frame_ids, -1, 0, 0)
+
+    last: Optional[Dict[str, Any]] = None
+    for i in range(len(out)):
+        if out[i] is None:
+            if last is not None:
+                out[i] = last
+        else:
+            last = out[i]
+    if last is not None:
+        for i in range(len(out)):
+            if out[i] is None:
+                out[i] = last
+
+    return [x for x in out if x is not None]
+
+
 def _split_frame_ids_for_segments(frame_ids: List[int], segments: int) -> List[List[int]]:
     n = int(len(frame_ids))
     segments = int(max(1, min(int(segments), n)))
@@ -90,38 +165,50 @@ def _split_frame_ids_for_segments(frame_ids: List[int], segments: int) -> List[L
     return out
 
 
-def _cv_reader_segment_worker(args: Tuple[str, List[int], int, int, int, str, int, int, int]) -> Tuple[int, List[Dict[str, Any]]]:
-    video_path, part_ids, seek_frame, end_frame, thread_count, thread_type, export_pixels, out_w, out_h = args
+def _cv_reader_segment_worker(args: Tuple[str, List[int], int, int, int, str, int, int, int, int, str]) -> Tuple[int, List[Dict[str, Any]]]:
+    video_path, part_ids, seek_frame, end_frame, thread_count, thread_type, export_pixels, export_mv, out_w, out_h, bitcost_grid = args
     try:
         from cv_reader_fast import read_video_fast_selected_segment
     except ImportError:
         from codec_video_prep.cv_reader_fast import read_video_fast_selected_segment
+
+    kwargs = dict(
+        seek_frame=int(seek_frame),
+        end_frame=int(end_frame),
+        thread_count=int(thread_count),
+        export_bitcost=1,
+        export_mv=int(export_mv),
+        thread_type=str(thread_type),
+        export_pixels=int(export_pixels),
+        out_w=int(out_w),
+        out_h=int(out_h),
+        bitcost_grid=str(bitcost_grid),
+    )
     try:
         items = read_video_fast_selected_segment(
             str(video_path),
             [int(x) for x in part_ids],
-            seek_frame=int(seek_frame),
-            end_frame=int(end_frame),
-            thread_count=int(thread_count),
-            export_bitcost=1,
-            thread_type=str(thread_type),
-            export_pixels=int(export_pixels),
-            out_w=int(out_w),
-            out_h=int(out_h),
+            **kwargs,
         )
-    except Exception:
-        from compressed_video_preinfer.cv_reader_fast import read_video_fast_selected_segment
+    except TypeError as exc:
+        msg = str(exc)
+        if "export_residual" not in msg and "bitcost_grid" not in msg and "arguments" not in msg:
+            raise
+        kwargs.pop("export_residual", None)
+        kwargs.pop("bitcost_grid", None)
         items = read_video_fast_selected_segment(
             str(video_path),
             [int(x) for x in part_ids],
-            seek_frame=int(seek_frame),
-            end_frame=int(end_frame),
-            thread_count=int(thread_count),
-            export_bitcost=1,
-            thread_type=str(thread_type),
-            export_pixels=int(export_pixels),
-            out_w=int(out_w),
-            out_h=int(out_h),
+            **kwargs,
+        )
+    except Exception:
+        from compressed_video_preinfer.cv_reader_fast import read_video_fast_selected_segment
+        kwargs.pop("export_residual", None)
+        kwargs.pop("bitcost_grid", None)
+        items = read_video_fast_selected_segment(
+            str(video_path),
+            [int(x) for x in part_ids],
+            **kwargs,
         )
     return int(part_ids[0] if part_ids else -1), list(items)
 
@@ -134,8 +221,10 @@ def _fetch_bitcost_parallel_segments(
     thread_type: str,
     guard_frames: int,
     export_pixels: int = 0,
+    export_mv: int = 0,
     out_w: int = 0,
     out_h: int = 0,
+    bitcost_grid: str = "all",
 ) -> List[Dict[str, Any]]:
     if _read_video_fast_selected_segment is None:
         raise RuntimeError("cv_reader_fast segment seek API is not available")
@@ -151,7 +240,7 @@ def _fetch_bitcost_parallel_segments(
         jobs.append((
             str(video_path), part, seek_frame, end_frame,
             int(thread_count), str(thread_type),
-            int(export_pixels), int(out_w), int(out_h),
+            int(export_pixels), int(export_mv), int(out_w), int(out_h), str(bitcost_grid),
         ))
 
     results: List[Tuple[int, List[Dict[str, Any]]]] = []
@@ -198,23 +287,174 @@ def _fetch_bitcost_parallel_segments(
     return ordered
 
 
-def cv_reader_fetch_bitcost(
+@dataclass(frozen=True)
+class CvReaderFetchResult:
+    """Normalized cv_reader records and decode-path diagnostics."""
+
+    items: Tuple[Dict[str, Any], ...]
+    diagnostics: Dict[str, Any]
+    requested_refs: Tuple[FrameRef, ...] = ()
+    actual_refs: Tuple[FrameRef, ...] = ()
+
+
+def _strict_frame_refs(
+    frame_ids: List[int],
+    items: List[Dict[str, Any]],
+) -> Tuple[Tuple[FrameRef, ...], Tuple[FrameRef, ...]]:
+    requested = tuple(
+        FrameRef(frame_id_compat=int(frame_id), sample_index=int(index))
+        for index, frame_id in enumerate(frame_ids)
+    )
+    actual = tuple(
+        FrameRef(
+            frame_id_compat=int(item["frame_idx"]),
+            sample_index=int(index),
+            pts=(
+                None
+                if item.get("actual_pts") is None
+                else int(item["actual_pts"])
+            ),
+            pts_state=(
+                "unknown"
+                if item.get("actual_pts") is None
+                else "valid"
+            ),
+        )
+        for index, item in enumerate(items)
+    )
+    return requested, actual
+
+
+def _normalize_cv_reader_items(
+    all_frames: List[Dict[str, Any]],
+    frame_ids: List[int],
+    wanted_keys: set[str],
+    *,
+    export_pixels: int,
+    export_mv: int,
+    allow_substitution: bool,
+) -> List[Dict[str, Any]]:
+    if not allow_substitution:
+        if len(all_frames) != len(frame_ids):
+            raise RuntimeError(
+                "strict cv_reader output count mismatch: "
+                f"requested={len(frame_ids)} actual={len(all_frames)}"
+            )
+        normalized: List[Dict[str, Any]] = []
+        for expected_fid, fr in zip(frame_ids, all_frames):
+            actual_fid = int(fr.get("frame_idx", -1))
+            if actual_fid != int(expected_fid):
+                raise RuntimeError(
+                    "strict cv_reader output order mismatch: "
+                    f"requested={int(expected_fid)} actual={actual_fid}"
+                )
+            item: Dict[str, Any] = {"frame_idx": int(expected_fid)}
+            bitcost = fr.get("bitcost")
+            if isinstance(bitcost, dict):
+                for key in wanted_keys:
+                    if key in bitcost:
+                        item[key] = np.asarray(bitcost[key])
+            if not any(key in item for key in wanted_keys):
+                raise RuntimeError(
+                    f"strict cv_reader result missing requested bitcost grid: {sorted(wanted_keys)}"
+                )
+            for key in (
+                "actual_pts",
+                "best_effort_timestamp",
+                "frame_pts",
+                "pkt_dts",
+                "pict_type",
+            ):
+                if key in fr:
+                    item[key] = fr[key]
+            if export_pixels:
+                if "pixels" not in fr:
+                    raise RuntimeError(
+                        f"strict cv_reader result missing pixels for frame {expected_fid}"
+                    )
+                item["pixels"] = fr["pixels"]
+            if export_mv and fr.get("motion_vectors") is not None:
+                mv = fr["motion_vectors"]
+                if isinstance(mv, dict) and mv.get("motion_vectors") is not None:
+                    item["motion_vectors"] = np.asarray(
+                        mv["motion_vectors"],
+                        dtype=np.int32,
+                    )
+            normalized.append(item)
+        return normalized
+
+    lookup = {int(frame["frame_idx"]): frame for frame in all_frames}
+    out: List[Optional[Dict[str, Any]]] = [None] * len(frame_ids)
+    last_good: Optional[Dict[str, Any]] = None
+    for i, fid in enumerate(frame_ids):
+        item: Dict[str, Any] = {"frame_idx": int(fid)}
+        fr = lookup.get(int(fid))
+        if fr is not None:
+            bitcost = fr.get("bitcost")
+            if isinstance(bitcost, dict):
+                for key in wanted_keys:
+                    if key in bitcost:
+                        item[key] = np.asarray(bitcost[key])
+            for key in (
+                "actual_pts",
+                "best_effort_timestamp",
+                "frame_pts",
+                "pkt_dts",
+                "pict_type",
+            ):
+                if key in fr:
+                    item[key] = fr[key]
+            if export_pixels and "pixels" in fr:
+                item["pixels"] = fr["pixels"]
+            if export_mv and fr.get("motion_vectors") is not None:
+                mv = fr["motion_vectors"]
+                if isinstance(mv, dict) and mv.get("motion_vectors") is not None:
+                    item["motion_vectors"] = np.asarray(
+                        mv["motion_vectors"],
+                        dtype=np.int32,
+                    )
+            last_good = item
+        elif last_good is not None:
+            item = dict(last_good)
+            item["frame_idx"] = int(fid)
+        out[i] = item
+
+    if last_good is not None:
+        for i in range(len(out)):
+            if out[i] is None or len(out[i]) <= 1:
+                out[i] = dict(last_good)
+                out[i]["frame_idx"] = int(frame_ids[i])
+    return [item for item in out if item is not None]
+
+
+def cv_reader_fetch_bitcost_result(
     video_path: str,
     frame_ids: list,
     bitcost_grid: str = "all",
     export_pixels: int = 0,
+    export_mv: int = 0,
     out_w: int = 0,
     out_h: int = 0,
     parallel_segments: int = 0,
     threads_per_segment: int = 4,
     segment_guard_frames: int = 30,
-) -> list[dict]:
-    """Fetch bit-cost maps aligned with frame_ids using cv_reader_fast."""
+    decode_mode: str = "sequential",
+    decode_index_cache_dir: str = "",
+    decode_sparse_switch_margin: float = 0.90,
+    decode_sparse_seek_overhead_packets: float = 64.0,
+    decode_sparse_merge_gap_packets: int = 0,
+    source_width: int = 0,
+    source_height: int = 0,
+    source_duration_sec: Optional[float] = None,
+) -> CvReaderFetchResult:
+    """Fetch bitcost with opt-in strict H.264 selector/fallback evidence."""
     frame_ids = [int(x) for x in frame_ids]
     grid = str(bitcost_grid).lower().strip()
     codec_name = ffprobe_video_codec_name(str(video_path))
     if grid in {"adaptive", "auto"}:
-        if codec_name == "hevc":
+        if codec_name == "av1":
+            grid = "sub"
+        elif codec_name == "hevc":
             grid = "ctu"
         elif codec_name == "vp9":
             grid = "ctu"
@@ -226,19 +466,88 @@ def cv_reader_fetch_bitcost(
         "ctu": {"ctu_bit_cost"},
     }.get(grid, {"sub_mb_bit_cost", "mb_bit_cost", "ctu_bit_cost"})
 
+    if _env_flag("CVR_LEGACY_EXACT_BACKEND"):
+        items = _legacy_cv_reader_fetch_bitcost(str(video_path), frame_ids, wanted_keys)
+        return CvReaderFetchResult(
+            items=tuple(items),
+            diagnostics={
+                "backend": "legacy_cv_reader",
+                "requested_mode": str(decode_mode),
+                "selected_mode": "sequential",
+                "fallback_used": False,
+                "substitution_contract": "legacy_nearest_or_last_compatibility",
+            },
+        )
+
     # Decode sequentially, but only materialize Python/numpy objects for target frames.
     # Frame threading is faster for long sparse VideoMME-style sampling; the C++
     # reader disables decoder-internal target-only accounting for that mode because
     # frame threading drops opaque_ref under the new bitcost_only patch.
     thread_count = int(os.environ.get("CV_READER_FAST_THREAD_COUNT", "1"))
+    if codec_name == "av1":
+        thread_count = int(os.environ.get("CV_READER_AV1_THREAD_COUNT", thread_count))
     thread_type = os.environ.get("CV_READER_FAST_THREAD_TYPE", "frame")
     if codec_name in {"hevc", "h264"} and "CV_READER_FAST_THREAD_TYPE" not in os.environ:
         # The patched HEVC bitcost path stores CTU maps correctly under slice
         # threading; frame threading can crash inside FFmpeg's HEVC decoder.
         thread_type = "slice"
 
+    requested_mode = str(decode_mode).lower().strip()
+    if requested_mode not in {"sequential", "auto", "sparse"}:
+        raise ValueError(f"unsupported cv_reader decode mode: {decode_mode!r}")
+    if requested_mode == "sparse" and codec_name != "h264":
+        raise ValueError(
+            f"decode_mode=sparse only supports H.264, got {codec_name or 'unknown'}"
+        )
+    if requested_mode in {"auto", "sparse"} and codec_name == "h264":
+        from codec_selector.media import decode_h264_cv_reader_production
+
+        cache_dir = (
+            Path(decode_index_cache_dir)
+            if str(decode_index_cache_dir)
+            else Path(video_path).parent / ".decode_index_cache"
+        )
+        batch = decode_h264_cv_reader_production(
+            Path(video_path),
+            frame_ids,
+            cache_dir,
+            mode=requested_mode,
+            switch_margin=float(decode_sparse_switch_margin),
+            seek_overhead_packets=float(decode_sparse_seek_overhead_packets),
+            merge_gap_packets=int(decode_sparse_merge_gap_packets),
+            source_width=int(source_width),
+            source_height=int(source_height),
+            source_duration_sec=source_duration_sec,
+            export_pixels=int(export_pixels),
+            export_mv=int(export_mv),
+            out_w=int(out_w),
+            out_h=int(out_h),
+            bitcost_grid=str(grid),
+            thread_count=int(thread_count),
+            thread_type=str(thread_type),
+        )
+        items = _normalize_cv_reader_items(
+            list(batch.items),
+            frame_ids,
+            wanted_keys,
+            export_pixels=int(export_pixels),
+            export_mv=int(export_mv),
+            allow_substitution=False,
+        )
+        diagnostics = dict(batch.diagnostics)
+        diagnostics["index_cache_dir"] = str(cache_dir)
+        diagnostics["legacy_parallel_segments_ignored"] = int(parallel_segments)
+        return CvReaderFetchResult(
+            items=tuple(items),
+            diagnostics=diagnostics,
+            requested_refs=tuple(batch.requested_refs),
+            actual_refs=tuple(batch.actual_refs),
+        )
+
     all_frames = None
-    if int(parallel_segments) > 1:
+    av1_diagnostics = {}
+    av1_sparse = codec_name == "av1" and _env_flag("CV_READER_AV1_SPARSE")
+    if int(parallel_segments) > 1 and not av1_sparse:
         try:
             all_frames = _fetch_bitcost_parallel_segments(
                 video_path=str(video_path),
@@ -248,60 +557,123 @@ def cv_reader_fetch_bitcost(
                 thread_type=str(thread_type),
                 guard_frames=int(segment_guard_frames),
                 export_pixels=int(export_pixels),
+                export_mv=int(export_mv),
                 out_w=int(out_w),
                 out_h=int(out_h),
+                bitcost_grid=str(grid),
             )
         except Exception as exc:
             print(f"[warn] parallel cv_reader segment seek failed, fallback to serial: {exc}")
 
     if all_frames is None:
-        all_frames = _read_video_fast_selected(
-            str(video_path),
-            frame_ids,
-            thread_count=thread_count,
+        kwargs = dict(
+            thread_count=int(thread_count),
             export_bitcost=1,
-            thread_type=thread_type,
-            export_pixels=export_pixels,
-            out_w=out_w,
-            out_h=out_h,
+            export_mv=int(export_mv),
+            thread_type=str(thread_type),
+            export_pixels=int(export_pixels),
+            out_w=int(out_w),
+            out_h=int(out_h),
+            bitcost_grid=str(grid),
         )
+        try:
+            if av1_sparse:
+                import importlib
+                from codec_selector.media.av1_sparse import read_av1_selected
 
-    lookup = {int(f["frame_idx"]): f for f in all_frames}
-    out = [None] * len(frame_ids)
-    last_good = None
+                reader = importlib.import_module(_read_video_fast_selected.__module__)
+                all_frames, av1_diagnostics = read_av1_selected(
+                    str(video_path), frame_ids, reader=reader, **kwargs)
+            else:
+                all_frames = _read_video_fast_selected(str(video_path), frame_ids, **kwargs)
+        except TypeError as exc:
+            msg = str(exc)
+            if "export_residual" not in msg and "bitcost_grid" not in msg and "arguments" not in msg:
+                raise
+            kwargs.pop("export_residual", None)
+            kwargs.pop("bitcost_grid", None)
+            all_frames = _read_video_fast_selected(str(video_path), frame_ids, **kwargs)
 
-    for i, fid in enumerate(frame_ids):
-        fid = int(fid)
-        item = {"frame_idx": fid}
-        fr = lookup.get(fid)
-        if fr is not None:
-            if fr.get("bitcost") is not None:
-                bc = fr["bitcost"]
-                if "sub_mb_bit_cost" in wanted_keys and "sub_mb_bit_cost" in bc:
-                    item["sub_mb_bit_cost"] = np.asarray(bc["sub_mb_bit_cost"])
-                if "mb_bit_cost" in wanted_keys and "mb_bit_cost" in bc:
-                    item["mb_bit_cost"] = np.asarray(bc["mb_bit_cost"])
-                if "ctu_bit_cost" in wanted_keys and "ctu_bit_cost" in bc:
-                    item["ctu_bit_cost"] = np.asarray(bc["ctu_bit_cost"])
-            if "pict_type" in fr:
-                item["pict_type"] = fr["pict_type"]
-            if export_pixels and "pixels" in fr:
-                item["pixels"] = fr["pixels"]
-            last_good = item
-        elif last_good is not None:
-            item = dict(last_good)
-            item["frame_idx"] = fid
+    items = _normalize_cv_reader_items(
+        list(all_frames),
+        frame_ids,
+        wanted_keys,
+        export_pixels=int(export_pixels),
+        export_mv=int(export_mv),
+        allow_substitution=False,
+    )
+    requested_refs, actual_refs = _strict_frame_refs(frame_ids, items)
+    return CvReaderFetchResult(
+        items=tuple(items),
+        diagnostics={
+            "backend": "cv_reader_pixels",
+            "requested_mode": requested_mode,
+            "selected_mode": "sequential",
+            "fallback_used": requested_mode == "auto" and codec_name != "h264",
+            "fallback_stage": (
+                "codec_gate"
+                if requested_mode == "auto" and codec_name != "h264"
+                else None
+            ),
+            "fallback_reason": (
+                f"unsupported_codec:{codec_name or 'unknown'}"
+                if requested_mode == "auto" and codec_name != "h264"
+                else None
+            ),
+            "identity_contract": "frame_id_compat+strict_multiplicity",
+            "substitution_contract": "forbid",
+            "substitution_count": 0,
+            "legacy_parallel_segments": int(parallel_segments),
+            **av1_diagnostics,
+        },
+        requested_refs=requested_refs,
+        actual_refs=actual_refs,
+    )
 
-        out[i] = item
 
-    # back-fill leading Nones
-    if last_good is not None:
-        for i in range(len(out)):
-            if out[i] is None or len(out[i]) <= 1:
-                out[i] = dict(last_good)
-                out[i]["frame_idx"] = frame_ids[i]
+def cv_reader_fetch_bitcost(
+    video_path: str,
+    frame_ids: list,
+    bitcost_grid: str = "all",
+    export_pixels: int = 0,
+    export_mv: int = 0,
+    out_w: int = 0,
+    out_h: int = 0,
+    parallel_segments: int = 0,
+    threads_per_segment: int = 4,
+    segment_guard_frames: int = 30,
+    decode_mode: str = "sequential",
+    decode_index_cache_dir: str = "",
+    decode_sparse_switch_margin: float = 0.90,
+    decode_sparse_seek_overhead_packets: float = 64.0,
+    decode_sparse_merge_gap_packets: int = 0,
+    source_width: int = 0,
+    source_height: int = 0,
+    source_duration_sec: Optional[float] = None,
+) -> list[dict]:
+    """Compatibility wrapper returning only normalized cv_reader records."""
 
-    return [x for x in out if x is not None]
+    result = cv_reader_fetch_bitcost_result(
+        video_path=video_path,
+        frame_ids=frame_ids,
+        bitcost_grid=bitcost_grid,
+        export_pixels=export_pixels,
+        export_mv=export_mv,
+        out_w=out_w,
+        out_h=out_h,
+        parallel_segments=parallel_segments,
+        threads_per_segment=threads_per_segment,
+        segment_guard_frames=segment_guard_frames,
+        decode_mode=decode_mode,
+        decode_index_cache_dir=decode_index_cache_dir,
+        decode_sparse_switch_margin=decode_sparse_switch_margin,
+        decode_sparse_seek_overhead_packets=decode_sparse_seek_overhead_packets,
+        decode_sparse_merge_gap_packets=decode_sparse_merge_gap_packets,
+        source_width=source_width,
+        source_height=source_height,
+        source_duration_sec=source_duration_sec,
+    )
+    return list(result.items)
 
 
 def bitcost_item_to_score_map(item: Dict[str, Any], out_h: int, out_w: int,
@@ -322,7 +694,10 @@ def bitcost_item_to_score_map(item: Dict[str, Any], out_h: int, out_w: int,
     effective_grid = grid
     if grid == "adaptive" or grid == "auto":
         codec = str(codec_name).lower().strip() if codec_name else ""
-        if codec == "hevc" or codec == "h265":
+        if codec == "av1":
+            # Patched dav1d exports entropy cost on its native 4x4 unit grid.
+            effective_grid = "sub"
+        elif codec == "hevc" or codec == "h265":
             # H.265/HEVC: use CTU (64x64) as "macroblock" equivalent
             effective_grid = "ctu"
         elif codec == "vp9":
@@ -358,6 +733,57 @@ def bitcost_item_to_score_map(item: Dict[str, Any], out_h: int, out_w: int,
     s = max(s, 1e-6)
     arr = np.clip(arr / s, 0.0, 1.0).astype(np.float32)
     return cv2.resize(arr, (int(out_w), int(out_h)), interpolation=cv2.INTER_NEAREST)
+
+
+def bitcost_item_to_patch_scores(item: Dict[str, Any], hb: int, wb: int,
+                                 grid: str = "sub", pct: float = 99.0,
+                                 log_scale: bool = True,
+                                 codec_name: Optional[str] = None,
+                                 patch: int = 1) -> np.ndarray:
+    """Normalize bitcost directly on the patch grid without an HxW score map."""
+    effective_grid = str(grid).lower().strip()
+    if effective_grid in {"adaptive", "auto"}:
+        codec = str(codec_name).lower().strip()
+        if codec == "av1":
+            effective_grid = "sub"
+        elif codec in {"hevc", "h265", "vp9"}:
+            effective_grid = "ctu"
+        else:
+            effective_grid = "mb"
+    key = {"sub": "sub_mb_bit_cost", "mb": "mb_bit_cost", "ctu": "ctu_bit_cost"}.get(effective_grid, "sub_mb_bit_cost")
+    if key not in item:
+        key = next((k for k in ("sub_mb_bit_cost", "mb_bit_cost", "ctu_bit_cost") if k in item), "")
+    if not key:
+        raise RuntimeError(f"cv_reader result missing bitcost data: {list(item.keys())}")
+    arr = np.maximum(np.asarray(item[key], dtype=np.float32), 0.0)
+    if log_scale:
+        arr = np.log1p(arr)
+    scale = max(float(np.percentile(arr, float(pct))), 1e-6)
+    arr = np.clip(arr / scale, 0.0, 1.0).astype(np.float32)
+    p = max(1, int(patch))
+    out_h, out_w = int(hb) * p, int(wb) * p
+    # OpenCV INTER_NEAREST maps output coordinate i to floor(i * src / dst).
+    # Aggregate those repeated source samples per patch instead of materializing
+    # the full output pixel map.
+    src_y = np.floor(np.arange(out_h, dtype=np.float64) * arr.shape[0] / out_h).astype(np.int64)
+    src_x = np.floor(np.arange(out_w, dtype=np.float64) * arr.shape[1] / out_w).astype(np.int64)
+    y_weights = np.zeros((int(hb), arr.shape[0]), dtype=np.float32)
+    x_weights = np.zeros((int(wb), arr.shape[1]), dtype=np.float32)
+    for y in range(int(hb)):
+        y_weights[y] = np.bincount(src_y[y*p:(y+1)*p], minlength=arr.shape[0])
+    for x in range(int(wb)):
+        x_weights[x] = np.bincount(src_x[x*p:(x+1)*p], minlength=arr.shape[1])
+    return (y_weights @ arr @ x_weights.T).astype(np.float32)
+
+
+def bitcost_item_to_block_scores(item: Dict[str, Any], hb: int, wb: int,
+                                 block_size: int = 2, **kwargs: Any) -> np.ndarray:
+    """Return flattened block scores directly from codec bitcost."""
+    from codec_selector.codec_patch_gop.scoring import patch_scores_to_block_scores
+    return patch_scores_to_block_scores(
+        bitcost_item_to_patch_scores(item, hb=hb, wb=wb, **kwargs),
+        block_size=int(block_size),
+    ).reshape(-1).astype(np.float32)
 
 def cv_reader_fetch_mvres(video_path: str, frame_ids: List[int]) -> List[Dict[str, Any]]:
     """

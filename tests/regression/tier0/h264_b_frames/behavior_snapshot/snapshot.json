@@ -1,0 +1,86 @@
+{
+  "artifact_schema_version": 1,
+  "fixture_sha256": "407c51818551c95e0e6d8b6dba161dff5e609f4c8e50fc7304fc3ec28dae78e5",
+  "records": [
+    {
+      "actual_candidate_ordinals": [
+        0
+      ],
+      "actual_frame_id_compat": 0,
+      "actual_pixel_hash": "67e0d49ad282430028fd32fe0833b3069cc1da2c6891551a80e9875353de2887",
+      "actual_presentation_ordinal": 0,
+      "actual_pts": 0,
+      "actual_pts_state": "valid",
+      "actual_time_base": "1/12000",
+      "alignment_confidence": "exact",
+      "alignment_method": "serial_bgr24_pixel_sha256",
+      "requested_frame_id_compat": 0,
+      "requested_ordinal_hint": 0,
+      "requested_pts": 0,
+      "requested_pts_state": "valid",
+      "requested_time_base": "1/12000",
+      "substituted": false,
+      "substitution_reason": null
+    },
+    {
+      "actual_candidate_ordinals": [
+        1
+      ],
+      "actual_frame_id_compat": 1,
+      "actual_pixel_hash": "de0ba37c0f584ca0ab45efe1377472c17f49ca5fba7ad9cd4298102186c6ae95",
+      "actual_presentation_ordinal": 1,
+      "actual_pts": 1000,
+      "actual_pts_state": "valid",
+      "actual_time_base": "1/12000",
+      "alignment_confidence": "exact",
+      "alignment_method": "serial_bgr24_pixel_sha256",
+      "requested_frame_id_compat": 1,
+      "requested_ordinal_hint": 1,
+      "requested_pts": 1000,
+      "requested_pts_state": "valid",
+      "requested_time_base": "1/12000",
+      "substituted": false,
+      "substitution_reason": null
+    },
+    {
+      "actual_candidate_ordinals": [
+        6
+      ],
+      "actual_frame_id_compat": 6,
+      "actual_pixel_hash": "58553a8bed64c4db50a764b11f51921f0052ed71290b9f59d11927f9425fcb44",
+      "actual_presentation_ordinal": 6,
+      "actual_pts": 6000,
+      "actual_pts_state": "valid",
+      "actual_time_base": "1/12000",
+      "alignment_confidence": "exact",
+      "alignment_method": "serial_bgr24_pixel_sha256",
+      "requested_frame_id_compat": 6,
+      "requested_ordinal_hint": 6,
+      "requested_pts": 6000,
+      "requested_pts_state": "valid",
+      "requested_time_base": "1/12000",
+      "substituted": false,
+      "substitution_reason": null
+    },
+    {
+      "actual_candidate_ordinals": [
+        11
+      ],
+      "actual_frame_id_compat": 11,
+      "actual_pixel_hash": "a36db44fa5ac442159b924e0b8a19fc97ed14743c7ddb06a822c3207d90f9a8a",
+      "actual_presentation_ordinal": 11,
+      "actual_pts": 11000,
+      "actual_pts_state": "valid",
+      "actual_time_base": "1/12000",
+      "alignment_confidence": "exact",
+      "alignment_method": "serial_bgr24_pixel_sha256",
+      "requested_frame_id_compat": 11,
+      "requested_ordinal_hint": 11,
+      "requested_pts": 11000,
+      "requested_pts_state": "valid",
+      "requested_time_base": "1/12000",
+      "substituted": false,
+      "substitution_reason": null
+    }
+  ]
+}

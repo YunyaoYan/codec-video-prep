@@ -1,6 +1,31 @@
-# codec-video-prep (v0.2.5)
+# codec-video-prep (v0.3.1)
 
-Codec-aware video preprocessing for training and inference. Extracts codec-level bitcost information from **H.264 / HEVC / VP9** videos and turns them into patch-canvases ready for downstream vision models.
+Codec-aware video preprocessing for training and inference. Extracts bitcost maps from **H.264, HEVC, VP9**, and optionally **AV1**, and packs selected patches into canvases for downstream vision models such as LLaVA-OneVision-2.5.
+
+## OV2.5 inference
+
+`prepare_video` runs Adaptive PWindow, Adaptive RDO, or Readiness and returns RGB canvases with source frame and patch coordinates.
+
+```python
+from codec_video_prep import prepare_video
+
+result = prepare_video(
+    "input.mp4",
+    "prepared_video",
+    strategy="adaptive_pwindow",
+    target_canvas=64,
+    num_sampled_frames=512,
+    patch=16,
+    block_size=3,
+    max_pixels=313600,
+)
+images = result.images
+src_positions = result.src_positions
+```
+
+Use a new or empty output directory for each run. Pass both the canvases and their source positions to the processor configured for the checkpoint. See the [inference guide](docs/inference_wheel_guide.md) and the [Python example](examples/prepare_for_inference.py).
+
+For continuous H.264 decoding, `cv_reader_fast.read_video_stream` exports pixels, bitcost, and timestamps to a callback. See the [streaming API and demo](docs/h264_frame_streaming.md). Version 0.3.1 includes the BGR buffer alignment fix.
 
 ## What it does
 
@@ -14,25 +39,18 @@ Codec-aware video preprocessing for training and inference. Extracts codec-level
 
 ## Install
 
-### From PyPI (recommended)
-
-```bash
-python -m pip install codec-video-prep
-```
-
-Verify the installation:
-
-```bash
-codec-video-prep-doctor
-```
+The 0.3.0 wheels on [TestPyPI](https://test.pypi.org/project/codec-video-prep/0.3.0/) target Linux x86_64 on CPython 3.10 and 3.11. Use the source build below for 0.3.1 if you do not already have a matching wheel.
 
 ### From wheel file
 
 ```bash
-python -m pip install codec_video_prep-0.2.5-*.whl
+python -m pip install ./codec_video_prep-0.3.1-cp311-cp311-manylinux2014_x86_64.manylinux_2_17_x86_64.whl
+codec-video-prep-doctor
 ```
 
 ### Build from source
+
+The build below targets Linux. Install a C/C++ toolchain, make, NASM or Yasm, and system FFmpeg for `ffprobe`. Use a Python 3.10 or 3.11 virtual environment.
 
 1. Build the pixel-capable patched FFmpeg shared libraries:
 
@@ -40,12 +58,13 @@ python -m pip install codec_video_prep-0.2.5-*.whl
    bash build_pixel_ffmpeg.sh
    ```
 
-   This is the primary build path. It preserves reconstructed pixels and exposes codec bitcost data, which lets `cv_reader_fast` fetch pixels and codec features in one decode scan.
+   For AV1 bitcost, set `ENABLE_AV1_BITCOST=1` and `DAV1D_SOURCE_DIR` to a clean dav1d 1.4.1 source directory. This build also requires Meson and Ninja. See the [AV1 Dockerfile](docker/av1-bitcost/Dockerfile) for a complete build environment.
 
 2. Build and install the Python package:
 
 ```bash
 python -m pip install -e .
+codec-video-prep-doctor
 ```
 
 ---
@@ -352,7 +371,8 @@ selected = cv_reader_fast.read_video_fast_selected(
 │   ├── __init__.py          # Package exports
 │   ├── api.py               # run_preinfer() entrypoint
 │   ├── cli.py               # codec-video-prep CLI
-│   ├── config.py            # PreinferConfig
+│   ├── config/              # PreinferConfig and versioned config
+│   ├── inference.py        # prepare_video() and inference CLI
 │   ├── doctor.py            # codec-video-prep-doctor diagnostics
 │   └── libs/                # Bundled FFmpeg shared libraries
 ├── src/compressed_video_preinfer/  # Backward-compatible alias
@@ -382,16 +402,14 @@ The manylinux scripts use `build_pixel_ffmpeg.sh` by default, so wheels are buil
 # Build cp310 first (compiles FFmpeg)
 PY_TAG=cp310-cp310 bash scripts/build_manylinux_wheel.sh
 
-# Build remaining versions reusing FFmpeg
+# Build Python 3.11 reusing FFmpeg
 REUSE_FFMPEG=1 PY_TAG=cp311-cp311 bash scripts/build_manylinux_wheel.sh
-REUSE_FFMPEG=1 PY_TAG=cp312-cp312 bash scripts/build_manylinux_wheel.sh
-REUSE_FFMPEG=1 PY_TAG=cp313-cp313 bash scripts/build_manylinux_wheel.sh
 ```
 
 Output:
 
 ```
-wheelhouse/codec_video_prep-0.2.5-cp311-cp311-manylinux2014_x86_64.manylinux_2_17_x86_64.whl
+wheelhouse/codec_video_prep-0.3.1-cp311-cp311-manylinux2014_x86_64.manylinux_2_17_x86_64.whl
 ```
 
 ## Diagnostics
@@ -423,4 +441,8 @@ The old import path and CLI names are kept as aliases:
 - numpy >= 1.23, < 2.0
 - opencv-python-headless < 4.12
 - Pillow
+- PyYAML
+- `ffprobe` on `PATH`
 - Patched FFmpeg shared libraries (bundled in the wheel or built from `build_pixel_ffmpeg.sh`)
+
+FFmpeg and dav1d license texts are in [`third_party/licenses`](third_party/licenses).
