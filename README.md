@@ -23,7 +23,7 @@ images = result.images
 src_positions = result.src_positions
 ```
 
-Use a new or empty output directory for each run. Pass both the canvases and their source positions to the processor configured for the checkpoint. See the [inference guide](docs/inference_wheel_guide_zh.md) and the [Python example](examples/prepare_for_inference.py).
+Use a new or empty output directory for each run. Pass both the canvases and their source positions to the processor configured for the checkpoint. See the [inference guide](docs/inference_wheel_guide.md) and the [Python example](examples/prepare_for_inference.py).
 
 For continuous H.264 decoding, `cv_reader_fast.read_video_stream` exports pixels, bitcost, and timestamps to a callback. See the [streaming API and demo](docs/h264_frame_streaming.md). Version 0.3.1 includes the BGR buffer alignment fix.
 

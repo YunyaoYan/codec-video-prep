@@ -1,29 +1,29 @@
-# H.264 frame 并行与秒级 streaming
+# H.264 streaming with frame threading
 
-输入从**已经编码好的码流**开始：连续解码/codec 特征 → 每秒选 patch/拼图 → 消费者。此功能不执行编码，也不包含模型推理。
+The reader continuously decodes an existing H.264 bitstream and extracts codec features. The example selects patches for each one-second window and passes the assembled canvases to a consumer. Encoding and model inference are outside this example's scope.
 
-## 改动
+## Implementation
 
-- `ffmpeg_patch/bitcost_only/h264_frame_thread_bitcost.patch`：在 picture 发布给 frame 线程前分配 bitcost buffer，修复 frame 模式输出 `bitcost=None` 的问题。
-- `build_pixel_ffmpeg.sh`：在原 bitcost 结构补丁后应用这个修复。
-- `native/cv_reader_stream.h`：新增 `read_video_stream`，沿用现有像素和特征导出函数；连续会话、PTS 采样、回调、EOF drain、线程参数和分阶段计时。
-- `scripts/demo_h264_streaming.py`：每秒一个窗口，生成 1 anchor + 3 个 PWindow 拼图；可选选图进程、有界队列、按源顺序消费。
-- `scripts/validate_h264_frame_streaming.py`：独立进程中的单线程/多线程逐帧数值对照。
+- `ffmpeg_patch/bitcost_only/h264_frame_thread_bitcost.patch` allocates the bitcost buffer before publishing the picture to other frame threads. This fixes missing bitcost in frame-threaded mode.
+- `build_pixel_ffmpeg.sh` applies the frame-threading fix after the original bitcost structure patch.
+- `native/cv_reader_stream.h` implements `read_video_stream` with the existing pixel and feature exporters. It uses one continuous decode session and provides PTS-based sampling, callbacks, EOF draining, thread settings, and per-stage timing.
+- `scripts/demo_h264_streaming.py` builds one anchor and three PWindow canvases per second. It supports optional selection workers, a bounded queue, and consumption in source order.
+- `scripts/validate_h264_frame_streaming.py` compares single-threaded and multithreaded results frame by frame in separate processes.
 
-原 collector 在宏块解码时才创建 `H264Picture.bitcost_buf`，早先复制的 picture 引用仍是 NULL。现在软件 frame threading 在 `alloc_picture` 中预分配并初始化同一 version-2 布局，原有 CABAC/CAVLC 写入和 picture 引用计数共同使用该缓冲。单线程/slice collector 路径与现有 selected-frame API 默认值保持不变。
+The original collector allocated `H264Picture.bitcost_buf` during macroblock decoding, after some picture references had already been copied with a null buffer. Software frame threading now allocates and initializes the same version-2 layout in `alloc_picture`. The existing CABAC and CAVLC writers share the buffer through the picture's reference counting. Single-threaded and slice decoding continue to use their existing collectors and selected-frame defaults.
 
-本接口目前只接受 H.264，使用 **pixel-capable / bitcost-only** FFmpeg 构建。未声称支持 full-skip 构建、其他 codec、所有 H.264 profile、损坏码流或选择性 collector bitmap。
+Validation covers H.264 with the pixel-capable, bitcost-only FFmpeg build. Full-skip builds, other codecs, exhaustive H.264 profile coverage, damaged bitstreams, and selective collector bitmaps are outside the validated scope.
 
-## 构建
+## Build
 
-在新的 checkout 中执行项目现有构建步骤（构建脚本会重建 checkout 内的 build/install 输出）：
+Run these commands in a fresh checkout. The build script recreates the build and installation directories in that checkout.
 
 ```bash
 CVR_BUILD_JOBS=4 bash build_pixel_ffmpeg.sh
 python -m pip install -e .
 ```
 
-必须同时更新 FFmpeg 库和 Python 扩展。只更新扩展会在 frame 模式遇到缺失 bitcost 时明确报错。不要在一个进程里混载旧/新 FFmpeg；用新进程检查实际加载库。
+Update the FFmpeg libraries and Python extension together. In frame-threaded mode, the extension raises an error if the libraries omit bitcost. Load one matching set of FFmpeg libraries per process. Use a fresh process to verify which libraries are loaded.
 
 ## Native API
 
@@ -36,28 +36,28 @@ def consume(frame):
     bgr = frame["pixels"]
     costs = frame["bitcost"]["sub_mb_bit_cost"]
     # Store or process the owned arrays here.
-    return True  # Return False to stop; exceptions propagate after cleanup.
+    return True  # Return False to stop. Exceptions propagate after cleanup.
 
 stats = cv_reader_fast.read_video_stream(
     "input.mp4", consume,
     sample_fps=24.0,
     out_w=672, out_h=384,
-    max_seconds=0.0,          # 0: read through EOF
+    max_seconds=0.0,          # Use 0 to read through EOF.
     export_bitcost=1,
-    paced=0,                  # 1: feed packets according to DTS
-    decode_threads=4,         # 1..8
-    decode_mode="frame",     # frame or slice; default is slice + 1 thread
+    paced=0,                  # Use 1 to feed packets according to DTS.
+    decode_threads=4,         # Accepts 1 through 8.
+    decode_mode="frame",     # Defaults to slice mode with one thread.
 )
 ```
 
-- `frame_idx` 是本次连续会话中的解码输出序号。`source_time_s` 从第一张输出图像的 PTS 归零；`actual_pts`、`frame_pts` 和 `best_effort_timestamp` 保留原始时间戳整数。
-- `sample_fps` 控制导出候选，不改变原始码流参考帧解码。`max_seconds` 是导出截止时间，不会把每秒窗口变成独立 GOP。
-- `pixels` 为 BGR，bitcost 为 float32 sub-grid；数组拥有独立内存，可在后续解码和关闭后继续持有。
-- 重建设置沿用原实验的 `skip_loop_filter=AVDISCARD_ALL`。这是同一重建约定下的单/多线程对照。
-- `paced=1` 按相对首包 DTS 回放，需要 packet DTS；它模拟包持续到达，不等同于整秒码流一次到齐。
-- native 返回 `actual_threads`、`active_thread_type`、帧/包数量及 `probe_s/read_s/send_s/receive_s/feature_s/pixels_s/callback_s` 等统计。内部线程可以与回调重叠，send/receive 阻塞时间不等于解码线程的全部 CPU 时间。
+- `frame_idx` is the decoded output frame index within the session. `source_time_s` is relative to the first output frame's PTS. `actual_pts`, `frame_pts`, and `best_effort_timestamp` retain their original integer timestamp values.
+- `sample_fps` controls which candidates the reader exports. It still decodes the reference frames required by the bitstream. `max_seconds` limits how long the reader exports frames. Decoding remains continuous across windows.
+- `pixels` contains BGR data and the bitcost sub-grid uses `float32`. Both arrays own their memory, so they remain valid as decoding continues and after the reader closes.
+- Reconstruction uses `skip_loop_filter=AVDISCARD_ALL` in both the single-threaded and multithreaded runs.
+- `paced=1` uses each packet's DTS relative to the first packet's DTS. Packets need DTS values to simulate their arrival over time.
+- Reported statistics include `actual_threads`, `active_thread_type`, frame and packet counts, and timings such as `probe_s`, `read_s`, `send_s`, `receive_s`, `feature_s`, `pixels_s`, and `callback_s`. Decoder threads can run during callbacks. The send and receive timings measure wall-clock time spent in those calls.
 
-## 秒级拼图 demo
+## One-second window demo
 
 ```bash
 OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 \
@@ -66,13 +66,13 @@ python scripts/demo_h264_streaming.py input.mp4 \
   --selection-workers 1 --output-dir output/stream-demo
 ```
 
-默认输出每秒窗口的候选数量、拼图尺寸、就绪墙钟；`--paced` 增加窗口结束到消费者的延迟。`--output-dir` 可省略；提供时保存 NPZ，包含实际拼图、patch 来源位置和帧ID→源时间映射。输出目录必须是新目录。延迟相对名义整秒窗口末端计算；最后不足一秒的窗口可能显示负值，不应混入完整窗口的延迟统计。
+By default, the demo reports the candidate count, canvas dimensions, and wall-clock time when each window is ready. With `--paced` it also reports the elapsed time from the nominal end of the window to consumption. Provide `--output-dir` with a new directory to save NPZ files containing the canvases, source patch positions, and a mapping from frame IDs to source timestamps. The final partial window can report a negative latency because it closes before its nominal one-second boundary. Exclude it when computing latency for full windows.
 
-每张拼图为 672×384，patch16、merge3；每窗口 4 张。窗口在下一窗口候选出现时关闭，EOF 会提交最后的部分窗口。`--selection-workers 0` 同进程处理；1/2 启用工作进程，最多排队 `2×workers` 个窗口，并按提交顺序消费。工作者返回真实拼图和位置数组，不只返回校验值；当前传输使用进程间复制，尚未做共享内存优化。
+Each window produces four 672×384 canvases using patch size 16 and a spatial merge size of 3. A candidate from the next window closes the current one, and EOF flushes the final partial window. `--selection-workers 0` selects patches in the main process. With 1 or 2 workers, the demo queues at most twice the number of workers in windows and delivers results in submission order. Workers return the canvas and position arrays via interprocess copies.
 
-`stream_windows(..., consume=...)` 的消费者拿到这些数组，可以在该接口后接 Processor/GPU。该示例本身不运行模型，不包含 BF16/KV-cache 改动。
+The consumer passed to `stream_windows(..., consume=...)` receives these arrays and can pass them to a model processor or GPU inference service. The demo ends at the consumer and exercises CPU preprocessing only.
 
-## 一致性验证
+## Validate output consistency
 
 ```bash
 python scripts/validate_h264_frame_streaming.py \
@@ -80,7 +80,7 @@ python scripts/validate_h264_frame_streaming.py \
   --threads 2 4 8 --output-dir output/frame-validation
 ```
 
-默认使用安装版本的单线程作为参照，完整解码每条视频的全部源帧。可用 `--max-seconds 6` 做小检查。若要对照独立旧库：
+By default, the validator uses the installed reader in single-threaded mode as its reference and decodes every source frame in each video. Use `--max-seconds 6` for a shorter check. To compare with a separately installed older reader, run the following command.
 
 ```bash
 python scripts/validate_h264_frame_streaming.py \
@@ -90,10 +90,10 @@ python scripts/validate_h264_frame_streaming.py \
   --output-dir output/old-vs-new
 ```
 
-`--reference-legacy` 仅用于旧 streaming API 尚无线程参数的情况。runtime 目录包含可导入的 `cv_reader_fast` 扩展，或 `codec_video_prep` 包。
+Use `--reference-legacy` only when the reference streaming API predates the thread settings. Each runtime directory must contain an importable `cv_reader_fast` extension or `codec_video_prep` package.
 
-验证工具检查实际 sub-bitcost 数组，记录最大绝对误差、MAE、差异元素数；核对帧序号、PTS、源时间、I/P/B 类型、宽高、codec 和网格元数据，检查 EOF/帧数。像素哈希只作为诊断，像素差异不会使 bitcost/身份检查失败。
+The validator compares the sub-grid bitcost arrays and records maximum absolute error, mean absolute error, and the number of differing elements. It checks frame indices, PTS, source times, picture types, dimensions, codec and grid metadata, EOF, and frame count. Pixel hashes are diagnostic only. The bitcost and frame identity checks run independently of pixel differences.
 
-`PASS_EXACT` 表示 bitcost 与身份全部精确相等。数值差异会产生 `REVIEW_REQUIRED` 和非零退出码，应检查差异大小与时序；这不等于一律认定微小差异不可接受。空特征、非有限值、网格错误或解码异常会写入 `FAILED.json`。工具不采用一个掩盖错帧的自动宽松阈值。
+`PASS_EXACT` means that bitcost and frame identity match exactly. Numerical differences produce `REVIEW_REQUIRED` and a nonzero exit code so that the magnitude and timing can be inspected. Missing features, nonfinite values, invalid grids, and decode errors produce `FAILED.json`. The validator reports numerical differences directly to keep frame mismatches visible.
 
-输出包含每视频结果、逐帧压缩 trace、单/多线程进程的扩展和实际 libavcodec 路径及哈希。对 Linux `/proc/self/maps` 可获取库身份；其他平台需额外核查加载库。输出可能含本机输入/库路径，分享原始结果前按需要处理。
+Outputs include results for each video, compressed per-frame traces, and the paths and hashes of the reader extension and loaded libavcodec in the single-threaded and multithreaded processes. On Linux, the validator checks `/proc/self/maps` for the loaded library. On other platforms, verify the loaded library separately. Review the reports for local input and library paths before sharing them.

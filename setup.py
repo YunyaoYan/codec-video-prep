@@ -86,7 +86,7 @@ setup(
         "codec_selector": [],
     },
     data_files=[
-        ("share/codec-video-prep/docs", ["docs/inference_wheel_guide_zh.md"]),
+        ("share/codec-video-prep/docs", ["docs/inference_wheel_guide.md"]),
         ("share/codec-video-prep/examples", ["examples/prepare_for_inference.py"]),
         ("share/codec-video-prep/licenses", [str(p.relative_to(ROOT)) for p in sorted((ROOT / "third_party" / "licenses").glob("*.txt"))]),
         ("share/codec-video-prep/configs", ["configs/common.yaml"]),
